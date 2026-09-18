@@ -22,7 +22,7 @@ from database import (
 )
 
 _coord_lock = threading.Lock()
-_in_flight_pages: set[int] = set()
+_in_flight_pages: set[tuple] = set()
 
 # One background story-buffer prewarm at a time (avoids duplicate LLM batches).
 _story_buffer_lock = threading.Lock()
@@ -41,18 +41,25 @@ def _count_pending(rows: List[dict]) -> int:
     return n
 
 
-def try_acquire_page_summarize(page: int) -> bool:
-    """Return True if this caller owns page summarization; False if already in-flight."""
+def page_summary_key(page: int, *, page_size: int = 15, mode: str = "general",
+                     city: Optional[str] = None, province: Optional[str] = None,
+                     search_q: Optional[str] = None) -> tuple:
+    return (page, page_size, mode, (city or "").strip(), (province or "").strip(),
+            (search_q or "").strip())
+
+
+def try_acquire_page_summarize(page: int, **scope) -> bool:
+    key = page_summary_key(page, **scope)
     with _coord_lock:
-        if page in _in_flight_pages:
+        if key in _in_flight_pages:
             return False
-        _in_flight_pages.add(page)
+        _in_flight_pages.add(key)
         return True
 
 
-def release_page_summarize(page: int) -> None:
+def release_page_summarize(page: int, **scope) -> None:
     with _coord_lock:
-        _in_flight_pages.discard(page)
+        _in_flight_pages.discard(page_summary_key(page, **scope))
 
 
 def try_acquire_story_buffer_prewarm() -> bool:

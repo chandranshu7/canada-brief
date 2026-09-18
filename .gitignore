@@ -38,3 +38,9 @@ tmp/
 Thumbs.db
 .idea/
 .vscode/
+
+# Local audit/test environments and generated reports
+.venv*/
+.pytest_cache/
+frontend/test-results/
+frontend/playwright-report/

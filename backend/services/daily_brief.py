@@ -188,6 +188,7 @@ def _build_daily_brief_payload_uncached() -> Dict[str, Any]:
                 "category": _category_label(row),
                 "region": row.get("region"),
                 "image_url": row.get("image_url"),
+                "video_url": row.get("video_url"),
                 "link": row.get("link") or "",
             }
         )

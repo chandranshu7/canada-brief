@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import type { Article } from "@/lib/types";
 import {
   articleSourceCount,
@@ -28,21 +28,36 @@ export function ArticleDetailModal({
   bookmarked = false,
   onToggleBookmark,
 }: ArticleDetailModalProps) {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
   const handleKey = useCallback(
     (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
+      if (e.key === "Tab") {
+        const nodes = dialogRef.current?.querySelectorAll<HTMLElement>('button:not([disabled]):not([tabindex="-1"]), a[href], input, select, textarea, [tabindex="0"]');
+        if (!nodes?.length) return;
+        const first = nodes[0], last = nodes[nodes.length - 1];
+        if (e.shiftKey && (document.activeElement === first || !dialogRef.current?.contains(document.activeElement))) {
+          e.preventDefault(); last.focus();
+        } else if (!e.shiftKey && (document.activeElement === last || !dialogRef.current?.contains(document.activeElement))) {
+          e.preventDefault(); first.focus();
+        }
+      }
     },
     [onClose],
   );
 
   useEffect(() => {
     if (!article) return;
+    const previousFocus = document.activeElement as HTMLElement | null;
+    closeRef.current?.focus();
     document.addEventListener("keydown", handleKey);
     const prev = document.body.style.overflow;
     document.body.style.overflow = "hidden";
     return () => {
       document.removeEventListener("keydown", handleKey);
       document.body.style.overflow = prev;
+      previousFocus?.focus();
     };
   }, [article, handleKey]);
 
@@ -60,6 +75,7 @@ export function ArticleDetailModal({
   return (
     <div
       className="fixed inset-0 z-50 flex items-end justify-center sm:items-center sm:p-6"
+      ref={dialogRef}
       role="dialog"
       aria-modal="true"
       aria-labelledby="article-detail-title"
@@ -68,6 +84,7 @@ export function ArticleDetailModal({
         type="button"
         className="absolute inset-0 bg-[var(--cb-modal-backdrop)] backdrop-blur-md transition-opacity duration-300"
         aria-label="Close"
+        tabIndex={-1}
         onClick={onClose}
       />
 
@@ -84,7 +101,7 @@ export function ArticleDetailModal({
                 onClick={() => onToggleBookmark(article)}
                 className={`flex h-10 w-10 items-center justify-center rounded-full backdrop-blur-md transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--cb-accent)] ${
                   bookmarked
-                    ? "bg-black/60 text-[var(--cb-accent)] shadow-[0_0_15px_rgba(56,189,248,0.5)] ring-1 ring-[var(--cb-accent)]/50"
+                    ? "bg-black/60 text-[var(--cb-accent)]  ring-1 ring-[var(--cb-accent)]/50"
                     : "bg-black/40 text-white ring-1 ring-white/30 hover:bg-black/60 hover:ring-white/50"
                 }`}
                 aria-label={bookmarked ? "Remove from saved" : "Save story"}
@@ -100,6 +117,7 @@ export function ArticleDetailModal({
             <button
               type="button"
               onClick={onClose}
+              ref={closeRef}
               className="flex h-10 w-10 items-center justify-center rounded-full bg-black/40 text-white backdrop-blur-md transition hover:bg-black/60 ring-1 ring-white/30 hover:ring-white/50"
               aria-label="Close"
             >
@@ -110,7 +128,7 @@ export function ArticleDetailModal({
 
         <div className="overflow-y-auto overscroll-contain pb-safe">
           {/* Cinematic Edge-to-Edge Image */}
-          <div className="relative h-72 w-full overflow-hidden bg-[var(--cb-modal-image-bg)] sm:h-96">
+          <div className={`relative w-full overflow-hidden bg-[var(--cb-modal-image-bg)] ${imageSrc ? "h-56 sm:h-72" : "h-28"}`}>
             {imageSrc ? (
               // eslint-disable-next-line @next/next/no-img-element
               <img
@@ -134,7 +152,7 @@ export function ArticleDetailModal({
             <div className="absolute inset-0 bg-gradient-to-t from-[var(--cb-modal-bg)] via-[var(--cb-modal-bg)]/20 to-transparent" />
           </div>
 
-          <div className="relative z-10 -mt-16 space-y-6 px-5 pb-8 sm:-mt-20 sm:px-8">
+          <div className="relative z-10 space-y-6 px-5 pb-8 pt-6 sm:px-8">
             <div className="flex flex-wrap gap-2">
               {multi && (
                 <span className="rounded-full bg-[var(--cb-cluster-bg)] px-3 py-1 text-[11px] font-bold uppercase tracking-widest text-[var(--cb-cluster-text)] shadow-sm ring-1 ring-[var(--cb-cluster-ring)] backdrop-blur-md">
@@ -181,15 +199,15 @@ export function ArticleDetailModal({
               ) : null}
             </div>
 
-            {/* AI Summary Block - Glowing Glass Panel */}
-            <div className="relative overflow-hidden rounded-3xl border border-[var(--cb-ai-tray-border)] bg-[var(--cb-ai-tray-bg)] p-6 shadow-[inset_0_1px_1px_rgba(255,255,255,0.1)] backdrop-blur-xl">
+            {/* Summary Block - Glowing Glass Panel */}
+            <div className="relative overflow-hidden rounded-md border border-[var(--cb-ai-tray-border)] bg-[var(--cb-ai-tray-bg)] p-6 shadow-[inset_0_1px_1px_rgba(255,255,255,0.1)] backdrop-blur-xl">
               <div className="mb-4 flex items-center gap-2.5">
                 <span className="relative flex h-2 w-2">
-                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[var(--cb-ai-label)] opacity-75"></span>
+
                   <span className="relative inline-flex h-2 w-2 rounded-full bg-[var(--cb-ai-label)]"></span>
                 </span>
                 <span className="text-[11px] font-bold uppercase tracking-[0.15em] text-[var(--cb-ai-label)]">
-                  AI Summary
+                  Summary
                 </span>
               </div>
               {article.summary ? (
@@ -198,9 +216,9 @@ export function ArticleDetailModal({
                 </p>
               ) : (
                 <div className="flex items-center gap-3">
-                  <div className="flex h-4 w-4 shrink-0 animate-spin items-center justify-center rounded-full border-2 border-t-[var(--cb-accent)] border-r-transparent border-b-transparent border-l-transparent" />
+
                   <p className="text-[16px] leading-relaxed text-[var(--cb-text-muted)]">
-                    Generating story summary...
+                    Summary unavailable. Read the full article for details.
                   </p>
                 </div>
               )}
@@ -211,7 +229,7 @@ export function ArticleDetailModal({
                 href={href}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="group relative flex w-full items-center justify-center overflow-hidden rounded-2xl bg-[var(--cb-button-primary-bg)] py-4 text-[16px] font-bold tracking-wide text-[var(--cb-button-primary-text)] shadow-lg transition-all hover:scale-[1.02] hover:bg-[var(--cb-button-primary-hover)] hover:shadow-xl active:scale-95"
+                className="group relative flex w-full items-center justify-center overflow-hidden rounded-md bg-[var(--cb-button-primary-bg)] py-4 text-[16px] font-bold tracking-wide text-[var(--cb-button-primary-text)] shadow-lg transition-all hover:scale-[1.02] hover:bg-[var(--cb-button-primary-hover)] hover:shadow-xl active:scale-95"
               >
                 <span className="relative z-10 flex items-center gap-2">
                   Read Full Article

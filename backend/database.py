@@ -191,9 +191,11 @@ def _schema_ok(engine: Engine) -> bool:
 def _try_unique_news_link_index(conn) -> None:
     """Best-effort UNIQUE(link) — merge ingest assumes no duplicate links."""
     try:
-        conn.execute(
-            text("CREATE UNIQUE INDEX IF NOT EXISTS uq_news_link ON news(link)")
-        )
+        # A failed DDL statement aborts a PostgreSQL transaction without a savepoint.
+        with conn.begin_nested():
+            conn.execute(
+                text("CREATE UNIQUE INDEX IF NOT EXISTS uq_news_link ON news(link)")
+            )
         print("[db] unique index uq_news_link on news(link) ensured")
     except Exception as e:
         print(f"[db] unique index on news(link) skipped (duplicates or backend): {e}")
@@ -262,7 +264,7 @@ def init_db() -> None:
     with engine.begin() as conn:
         metadata.create_all(conn)
         _migrate_add_missing_columns(conn)
-        if inspect(engine).has_table("news"):
+        if inspect(conn).has_table("news"):
             _try_unique_news_link_index(conn)
         _ensure_read_indexes(conn)
 
@@ -421,8 +423,15 @@ def save_local_news_items(
     items: List[Dict], scope_city: str, scope_province: str
 ) -> None:
     """Replace all rows for this local scope."""
-    clear_local_scope(scope_city, scope_province)
-    save_local_articles(items, scope_city, scope_province)
+    sc, sp = scope_city.strip(), scope_province.strip()
+    prepared = [_article_row_for_local_insert({**a, "scope_city": sc, "scope_province": sp}) for a in items]
+    with get_engine().begin() as conn:
+        conn.execute(news_local_table.delete().where(
+            news_local_table.c.scope_city == sc,
+            news_local_table.c.scope_province == sp,
+        ))
+        if prepared:
+            conn.execute(insert(news_local_table), prepared)
 
 
 def load_local_feed_sorted(
@@ -824,6 +833,7 @@ def _article_row_for_insert(a: Dict) -> Dict:
         "coverage_level": a.get("coverage_level"),
         "feed_registry_key": a.get("feed_registry_key"),
         "image_url": a.get("image_url"),
+        "video_url": a.get("video_url"),
         "cluster_id": int(cid) if cid is not None else None,
         "trending_score": int(a["trending_score"])
         if a.get("trending_score") is not None
@@ -1054,9 +1064,12 @@ def get_articles() -> List[Dict]:
 
 
 def save_news_items(items: List[Dict]) -> None:
-    """Compatibility wrapper: clear then save."""
-    clear_articles()
-    save_articles(items)
+    """Atomically replace the feed; preserve existing rows if insertion fails."""
+    prepared = [_article_row_for_insert(a) for a in items]
+    with get_engine().begin() as conn:
+        conn.execute(news_table.delete())
+        if prepared:
+            conn.execute(insert(news_table), prepared)
 
 
 def get_all_news() -> List[Dict]:

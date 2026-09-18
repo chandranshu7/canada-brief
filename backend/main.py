@@ -698,7 +698,7 @@ def _run_page_summaries_background(
     except Exception as e:
         print(f"[page_summarize] background page={page} error: {e}")
     finally:
-        release_page_summarize(page)
+        release_page_summarize(page, page_size=page_size, mode=mode, city=city, province=province, search_q=search_q)
 
 
 def _run_ingest_general() -> tuple[int, int, int, float]:
@@ -1058,7 +1058,7 @@ def get_news(
     if skip_lazy_fill:
         pass
     elif pending_on_page > 0:
-        if not try_acquire_page_summarize(page):
+        if not try_acquire_page_summarize(page, page_size=page_size, mode=mode_clean, city=city_clean, province=province_clean, search_q=search_q):
             print(f"[lock] prevented duplicate page={page}")
             print(f"[request] fallback_used page={page} reason=in_flight")
         else:

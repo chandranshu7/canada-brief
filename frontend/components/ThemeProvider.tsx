@@ -36,16 +36,14 @@ export function useTheme(): ThemeContextValue {
 export function ThemeProvider({ children }: { children: React.ReactNode }) {
   const [preference, setPreferenceState] = useState<ThemePreference>("system");
   const [hydrated, setHydrated] = useState(false);
+  const [, setSystemRevision] = useState(0);
 
   useEffect(() => {
     setPreferenceState(loadThemePreference());
     setHydrated(true);
   }, []);
 
-  const resolved = useMemo((): ResolvedTheme => {
-    if (!hydrated) return "dark";
-    return resolveTheme(preference);
-  }, [hydrated, preference]);
+  const resolved: ResolvedTheme = hydrated ? resolveTheme(preference) : "dark";
 
   useEffect(() => {
     if (!hydrated) return;
@@ -56,7 +54,10 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (!hydrated || preference !== "system") return;
     const mq = window.matchMedia("(prefers-color-scheme: dark)");
-    const onChange = () => applyThemeToDocument("system");
+    const onChange = () => {
+      applyThemeToDocument("system");
+      setSystemRevision(n => n + 1);
+    };
     mq.addEventListener("change", onChange);
     return () => mq.removeEventListener("change", onChange);
   }, [preference, hydrated]);

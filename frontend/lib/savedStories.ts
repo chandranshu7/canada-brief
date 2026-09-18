@@ -18,6 +18,7 @@ type StoredRecord = {
   published?: string;
   region?: string;
   image_url?: string;
+  video_url?: string;
   link: string;
   category?: string;
   topic_category?: string;
@@ -73,6 +74,7 @@ function toArticle(r: StoredRecord): SavedArticle {
     published: r.published,
     region: r.region,
     image_url: r.image_url,
+    video_url: r.video_url,
     category: r.category,
     topic_category: r.topic_category,
     cluster_id: r.cluster_id,
@@ -91,6 +93,7 @@ function fromArticle(a: Article, savedAt: string): StoredRecord {
     published: a.published,
     region: a.region,
     image_url: a.image_url,
+    video_url: a.video_url,
     link: a.link ?? "",
     category: a.category,
     topic_category: a.topic_category,

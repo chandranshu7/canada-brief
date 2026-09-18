@@ -247,6 +247,16 @@ def _ratio(a: str, b: str) -> float:
     return float(SequenceMatcher(None, a, b).ratio())
 
 
+def _ratio_at_least(a: str, b: str, minimum: float) -> bool:
+    """Skip expensive matching only when its documented upper bounds cannot pass."""
+    if not a or not b:
+        return 0.0 >= minimum
+    matcher = SequenceMatcher(None, a, b)
+    return (matcher.real_quick_ratio() >= minimum
+            and matcher.quick_ratio() >= minimum
+            and matcher.ratio() >= minimum)
+
+
 def _containment_ok(short: str, long: str, min_short: int, min_ratio: float) -> bool:
     if len(short) < min_short or len(long) < min_short:
         return False
@@ -296,29 +306,27 @@ def _lexical_merge_allowed(
         return True
 
     ja = _jaccard(full_a, full_b)
-    ra = _ratio(title_a, title_b)
-
     cross = _category_conflict(a, b)
     sports_both = _looks_sports_matchup(a.get("title") or "") and _looks_sports_matchup(
         b.get("title") or ""
     )
 
     if cross:
-        if ja >= cross_cat_j and ra >= cross_cat_r:
+        if ja >= cross_cat_j and _ratio_at_least(title_a, title_b, cross_cat_r):
             return True
         return False
 
     if sports_both:
-        if ja >= sports_j and ra >= sports_r:
+        if ja >= sports_j and _ratio_at_least(title_a, title_b, sports_r):
             return True
         if title_a == title_b:
             return True
         return False
 
-    if ja >= j_strong and ra >= r_strong:
+    if ja >= j_strong and _ratio_at_least(title_a, title_b, r_strong):
         return True
 
-    if ra >= 0.92 and ja >= 0.38:
+    if ja >= 0.38 and _ratio_at_least(title_a, title_b, 0.92):
         return True
 
     shorter, longer = (

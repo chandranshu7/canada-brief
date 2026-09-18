@@ -158,10 +158,14 @@ function parseV2(raw: string | null): AppPreferences | null {
 
 export function loadAppPreferences(): AppPreferences {
   if (typeof window === "undefined") return DEFAULT_APP_PREFERENCES;
-  const v2 = parseV2(localStorage.getItem(STORAGE_V2));
-  if (v2) return v2;
-  const v1 = migrateFromV1();
-  if (v1) return v1;
+  try {
+    const v2 = parseV2(localStorage.getItem(STORAGE_V2));
+    if (v2) return v2;
+    const v1 = migrateFromV1();
+    if (v1) return v1;
+  } catch {
+    // Browsers can deny storage access; the feed still works with defaults.
+  }
   return DEFAULT_APP_PREFERENCES;
 }
 

@@ -86,6 +86,7 @@ export function NewsFeed({ initialPage = null }: NewsFeedProps) {
   const [totalRows, setTotalRows] = useState(initialPage?.totalCount ?? 0);
   const [initialLoading, setInitialLoading] = useState(!initialPage);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
   const [refreshPending, setRefreshPending] = useState(
     initialPage?.refreshPending ?? false,
   );
@@ -131,6 +132,10 @@ export function NewsFeed({ initialPage = null }: NewsFeedProps) {
   const pageSize = DEFAULT_PAGE_SIZE;
   const nextPageRef = useRef(2);
 
+  const requestGeneration = useRef(0);
+  const initialController = useRef<AbortController | null>(null);
+  const moreController = useRef<AbortController | null>(null);
+  const loadedScope = useRef<string | null>(initialPage ? `${buildPreferenceKey(DEFAULT_APP_PREFERENCES)}|` : null);
   const poolRef = useRef(pool);
   const seenRef = useRef(seen);
   const locationPrefRef = useRef(locationPref);
@@ -227,6 +232,22 @@ export function NewsFeed({ initialPage = null }: NewsFeedProps) {
     pool.length < totalRows;
 
   const loadInitial = useCallback(async () => {
+    initialController.current?.abort();
+    moreController.current?.abort();
+    const controller = new AbortController();
+    initialController.current = controller;
+    const generation = ++requestGeneration.current;
+    loadMoreInFlightRef.current = null;
+    setLoadingMore(false);
+    setLoadMoreError(null);
+    const scope = `${prefKey}|${debouncedSearch.trim()}`;
+    if (loadedScope.current !== null && loadedScope.current !== scope) {
+      poolRef.current = [];
+      setPool([]);
+      setTotalRows(0);
+      nextPageRef.current = 2;
+    }
+    loadedScope.current = scope;
     setInitialLoading(true);
     setError(null);
     try {
@@ -251,13 +272,16 @@ export function NewsFeed({ initialPage = null }: NewsFeedProps) {
         provinceCode: mode === "local" ? loc.province_code : null,
         locationSlug: mode === "local" ? loc.slug : null,
         search: q || null,
+        signal: controller.signal,
       });
+      if (controller.signal.aborted || generation !== requestGeneration.current) return;
       const initialDeduped = dedupeFeedArticlesStable(result.articles);
       if (initialDeduped.removed > 0) {
         console.warn(
           `[NewsFeed] feed_dedupe initial removed=${initialDeduped.removed} keys=${initialDeduped.removedKeys.slice(0, 8).join("; ")}`,
         );
       }
+      poolRef.current = initialDeduped.items;
       setPool(initialDeduped.items);
       setTotalRows(result.totalCount);
       setRefreshPending(result.refreshPending);
@@ -299,6 +323,7 @@ export function NewsFeed({ initialPage = null }: NewsFeedProps) {
         totalCount: result.totalCount,
       });
     } catch (e) {
+      if (controller.signal.aborted || generation !== requestGeneration.current) return;
       setRefreshPending(false);
       setError(
         e instanceof Error ? e.message : "Something went wrong loading the feed.",
@@ -308,7 +333,7 @@ export function NewsFeed({ initialPage = null }: NewsFeedProps) {
         setTotalRows(0);
       }
     } finally {
-      setInitialLoading(false);
+      if (!controller.signal.aborted && generation === requestGeneration.current) setInitialLoading(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- reloadNonce/prefKey force new callback when retry/location changes
   }, [pageSize, reloadNonce, prefKey, debouncedSearch]);
@@ -321,8 +346,12 @@ export function NewsFeed({ initialPage = null }: NewsFeedProps) {
     const lp = Math.max(1, Math.ceil(totalRows / pageSize) || 1);
     if (nextPageRef.current > lp) return [];
 
+    const generation = requestGeneration.current;
+    const controller = new AbortController();
+    moreController.current = controller;
     const promise = (async (): Promise<Article[]> => {
       setLoadingMore(true);
+      setLoadMoreError(null);
       try {
         const page = nextPageRef.current;
         const mode = feedModeRef.current;
@@ -341,7 +370,9 @@ export function NewsFeed({ initialPage = null }: NewsFeedProps) {
           provinceCode: mode === "local" ? loc.province_code : null,
           locationSlug: mode === "local" ? loc.slug : null,
           search: q || null,
+          signal: controller.signal,
         });
+        if (controller.signal.aborted || generation !== requestGeneration.current) return [];
         const merged = dedupeFeedArticlesStable([
           ...poolRef.current,
           ...result.articles,
@@ -351,7 +382,9 @@ export function NewsFeed({ initialPage = null }: NewsFeedProps) {
             `[NewsFeed] feed_dedupe append removed=${merged.removed} keys=${merged.removedKeys.slice(0, 8).join("; ")}`,
           );
         }
+        poolRef.current = merged.items;
         setPool(merged.items);
+        setTotalRows(result.totalCount);
         if (result.articles.length === 0) {
           nextPageRef.current = lp + 1;
         } else {
@@ -359,11 +392,15 @@ export function NewsFeed({ initialPage = null }: NewsFeedProps) {
         }
         return merged.items;
       } catch (e) {
-        console.error("[NewsFeed] loadMore failed", e);
+        if (!controller.signal.aborted && generation === requestGeneration.current) {
+          setLoadMoreError(e instanceof Error ? e.message : "Could not load more stories.");
+        }
         return [];
       } finally {
-        setLoadingMore(false);
-        loadMoreInFlightRef.current = null;
+        if (generation === requestGeneration.current) {
+          setLoadingMore(false);
+          loadMoreInFlightRef.current = null;
+        }
       }
     })();
 
@@ -390,6 +427,7 @@ export function NewsFeed({ initialPage = null }: NewsFeedProps) {
         !initialPage?.refreshPending &&
         !debouncedSearch.trim()
       ) {
+        loadedScope.current = `${prefKey}|${debouncedSearch.trim()}`;
         debugFeedState("using server-prefetched initial page", {
           articles: poolRef.current.length,
         });
@@ -397,7 +435,12 @@ export function NewsFeed({ initialPage = null }: NewsFeedProps) {
       }
     }
     void loadInitial();
-  }, [loadInitial, prefsHydrated, debouncedSearch, initialPage?.refreshPending]);
+    return () => {
+      initialController.current?.abort();
+      moreController.current?.abort();
+      requestGeneration.current += 1;
+    };
+  }, [loadInitial, prefsHydrated, debouncedSearch, prefKey, initialPage?.refreshPending]);
 
   const markSeen = useCallback((link: string) => {
     const key = normalizeArticleLink(link);
@@ -627,7 +670,7 @@ export function NewsFeed({ initialPage = null }: NewsFeedProps) {
     const obs = new IntersectionObserver(
       (entries) => {
         const hit = entries[0]?.isIntersecting;
-        if (hit && canFetchMore && !loadingMore && !initialLoading) {
+        if (hit && canFetchMore && !loadMoreError && !loadingMore && !initialLoading) {
           void loadMore();
         }
       },
@@ -639,6 +682,7 @@ export function NewsFeed({ initialPage = null }: NewsFeedProps) {
     feedReady,
     showFeedList,
     canFetchMore,
+    loadMoreError,
     loadingMore,
     loadMore,
     initialLoading,
@@ -668,7 +712,7 @@ export function NewsFeed({ initialPage = null }: NewsFeedProps) {
 
       <div className="mx-auto hidden w-full max-w-6xl px-5 md:block lg:px-8">
         <nav
-          className="mt-3 mb-2 flex items-center gap-2 rounded-2xl border border-[var(--cb-border)] bg-[var(--cb-surface)] p-1.5 shadow-sm"
+          className="cb-desktop-nav"
           aria-label="Primary"
         >
           {desktopTabs.map((tab) => {
@@ -693,7 +737,7 @@ export function NewsFeed({ initialPage = null }: NewsFeedProps) {
       </div>
 
       <main
-        className="cb-shell mx-auto mt-2 w-full max-w-6xl rounded-3xl px-4 pt-4 transition-opacity duration-200 ease-out sm:mt-3 sm:px-5 lg:px-8"
+        id="main-content" tabIndex={-1} className="mx-auto w-full max-w-6xl px-4 pt-6 sm:px-5 lg:px-8"
         aria-busy={initialLoading || loadingMore || refreshPending}
       >
         {showFeedSurface && (
@@ -744,10 +788,7 @@ export function NewsFeed({ initialPage = null }: NewsFeedProps) {
               !debouncedSearch.trim() &&
               topicsHydrated &&
               followedTopics.length === 0 && (
-                <p className="rounded-xl border border-dashed border-[var(--cb-border-subtle)] bg-[var(--cb-surface)]/70 px-3 py-2.5 text-center text-xs leading-relaxed text-[var(--cb-text-tertiary)]">
-                  Follow topics like AI, jobs, or housing in Profile to personalize
-                  your feed.
-                </p>
+                <div className="cb-personalize"><div><strong>Make room for what matters to you.</strong><p>Follow your interests for a more personal brief.</p></div><button type="button" onClick={() => handleNav("profile")}>Choose topics <span aria-hidden>↗</span></button></div>
               )}
 
             {showFeedList &&
@@ -765,6 +806,7 @@ export function NewsFeed({ initialPage = null }: NewsFeedProps) {
 
             {showFeedList && (
               <>
+                <div className="cb-section-heading"><h2 className="font-display">{debouncedSearch.trim() ? "Search results" : feedMode === "local" ? "Around you" : "The latest"}</h2><span>Find your perspective</span></div>
                 <CategoryStrip
                   categories={categories}
                   active={category}
@@ -827,7 +869,7 @@ export function NewsFeed({ initialPage = null }: NewsFeedProps) {
           </>
         )}
 
-        {feedReady && error && displayPool.length === 0 && (
+        {showFeedList && feedReady && error && displayPool.length === 0 && (
           <FeedEmptyState
             variant="error"
             title="Couldn’t load the feed"
@@ -836,7 +878,7 @@ export function NewsFeed({ initialPage = null }: NewsFeedProps) {
           />
         )}
 
-        {feedReady && error && displayPool.length > 0 && (
+        {showFeedList && feedReady && error && displayPool.length > 0 && (
           <div
             role="alert"
             className="mb-3 rounded-xl border border-[var(--cb-error-border)] bg-[var(--cb-error-bg)] px-4 py-3 text-left"
@@ -875,7 +917,7 @@ export function NewsFeed({ initialPage = null }: NewsFeedProps) {
           showFeedList &&
           personalizedFiltered.length > 0 &&
           (!error || displayPool.length > 0) && (
-            <ul className="flex flex-col gap-8 sm:gap-12 pb-4">
+            <ul className="cb-story-list pb-4">
               {personalizedFiltered.map((article, i) => (
                 <li key={article.id ?? `${article.link}-${i}`}>
                   <FeedCard
@@ -898,14 +940,14 @@ export function NewsFeed({ initialPage = null }: NewsFeedProps) {
             </ul>
           )}
 
-        {navTab === "saved" && seenReady && !error && (
-          <ul className="flex flex-col gap-8 sm:gap-12 pb-4">
+        {navTab === "saved" && seenReady && (
+          <ul className="cb-story-list pb-4">
             {savedBookmarks.length === 0 ? (
-              <FeedEmptyState
+              <li><FeedEmptyState
                 title="Nothing saved yet"
                 description="Tap the bookmark on any story to save it here."
                 variant="muted"
-              />
+              /></li>
             ) : (
               savedBookmarks.map((article, i) => (
                 <li
@@ -930,10 +972,17 @@ export function NewsFeed({ initialPage = null }: NewsFeedProps) {
 
         {showFeedList &&
           feedReady &&
-          personalizedFiltered.length > 0 &&
-          (!error || displayPool.length > 0) && (
+          canFetchMore &&
+          !error && (
             <div ref={loadSentinelRef} className="h-8 w-full" aria-hidden />
           )}
+
+        {showFeedList && loadMoreError && (
+          <div role="alert" className="py-4 text-center text-[var(--cb-text)]">
+            <p>{loadMoreError}</p>
+            <button type="button" className="mt-2 underline" onClick={() => void loadMore()}>Retry loading more stories</button>
+          </div>
+        )}
 
         {showFeedList && loadingMore && personalizedFiltered.length > 0 && (
           <div className="flex flex-col gap-8 sm:gap-12 pb-6" aria-hidden>

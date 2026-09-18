@@ -1,8 +1,8 @@
 """
 services/summarize.py
 
-Deterministic summaries only (RSS / HTML excerpt / title). No LLM calls.
-Legacy helpers (clean_summary, validate_summary) support older code paths.
+Optional OpenAI summaries with deterministic RSS / HTML / title fallback.
+Helpers normalize and validate summaries before storage and display.
 """
 
 import os
@@ -210,6 +210,9 @@ def _openai_summarize(title: str, article_excerpt: Optional[str]) -> str:
         print(f"[summarize] openai request error: {e!r}")
         return ""
 
+    if not isinstance(payload, dict) or payload.get("status") != "completed":
+        print("[summarize] incomplete or invalid OpenAI response; using fallback")
+        return ""
     return _extract_response_text(payload)
 
 # Caps (must match prompts + clean_summary)

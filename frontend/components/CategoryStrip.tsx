@@ -19,7 +19,7 @@ export function CategoryStrip({
   return (
     <div
       className="-mx-1 flex gap-2 overflow-x-auto px-1 pb-1 scrollbar-none"
-      role="tablist"
+      role="group"
       aria-label="Categories"
     >
       {pills.map((cat) => {
@@ -28,8 +28,7 @@ export function CategoryStrip({
           <button
             key={cat}
             type="button"
-            role="tab"
-            aria-selected={isOn}
+            aria-pressed={isOn}
             onClick={() => onChange(cat)}
             className={`${pill} ${
               isOn

@@ -39,18 +39,18 @@ export function LocalSetupCard({ onSelectLocation }: LocalSetupCardProps) {
         Choose your area
       </h2>
       <p className="mt-1 text-sm text-[var(--cb-text-tertiary)]">
-        Enter a city or postal code. We&apos;ll prioritize nearby and regional
+        Enter a Canadian city. We&apos;ll prioritize nearby and regional
         stories.
       </p>
 
       <label htmlFor="local-area-input" className="sr-only">
-        City or postal code
+        City
       </label>
       <input
         id="local-area-input"
         type="text"
         autoComplete="off"
-        placeholder="e.g. Ottawa or M5H"
+        placeholder="e.g. Ottawa"
         value={query}
         onChange={(e) => {
           setQuery(e.target.value);
@@ -63,14 +63,12 @@ export function LocalSetupCard({ onSelectLocation }: LocalSetupCardProps) {
       {open && suggestions.length > 0 && (
         <ul
           className="mt-2 max-h-56 overflow-auto rounded-xl border border-[var(--cb-search-border)] bg-[var(--cb-local-list-bg)] py-1 shadow-lg"
-          role="listbox"
+          aria-label="Matching cities"
         >
           {suggestions.map((opt) => (
             <li key={opt.slug}>
               <button
                 type="button"
-                role="option"
-                aria-selected={false}
                 className="flex w-full items-start px-4 py-2.5 text-left text-sm transition hover:bg-[var(--cb-local-row-hover)]"
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => pick(opt)}
@@ -86,8 +84,7 @@ export function LocalSetupCard({ onSelectLocation }: LocalSetupCardProps) {
 
       {open && query.trim().length > 0 && suggestions.length === 0 && (
         <p className="mt-3 text-xs text-[var(--cb-text-muted)]">
-          No matches yet. Try another spelling — postal code lookup is coming
-          soon.
+          No matches yet. Try another city or spelling.
         </p>
       )}
     </div>

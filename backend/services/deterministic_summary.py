@@ -46,9 +46,12 @@ def clamp_summary_display(text: str, max_len: int = _SUMMARY_MAX_LEN) -> str:
     if not s:
         return ""
     s = re.sub(r"\s+", " ", s).strip()
-    if len(s) <= max_len:
-        return _normalize_summary_tail(s)
-    cut = s[:max_len]
+    if max_len <= 0:
+        return ""
+    normalized = _normalize_summary_tail(s)
+    if len(normalized) <= max_len:
+        return normalized
+    cut = s[:max_len - 1]
     sp = cut.rfind(" ")
     if sp > max_len // 2:
         cut = cut[:sp]
