@@ -68,6 +68,7 @@ def test_api_contract(article, monkeypatch):
     from fastapi.testclient import TestClient
     db.save_news_items([article])
     monkeypatch.setattr(main, '_schedule_story_buffer_prewarm', lambda *a: None)
+    monkeypatch.setattr(main, '_schedule_general_ingest', lambda: False)
     client = TestClient(main.app)
     assert client.get('/health').json() == {'status': 'ok'}
     response = client.get('/news?page_size=100')
@@ -131,3 +132,56 @@ def test_rank_favors_recent_reporting():
     now=datetime.now(timezone.utc)
     base={'title':'Canadian transit funding','source':'CBC','category':'Canada'}
     assert compute_rank_score({**base,'published':now.isoformat()}) > compute_rank_score({**base,'published':(now-timedelta(days=10)).isoformat()})
+
+
+def test_populated_stale_feed_refreshes_without_losing_stories(article, monkeypatch):
+    import main
+    from fastapi.testclient import TestClient
+    from datetime import datetime, timezone
+    db.save_news_items([article])
+    scheduled = []
+    monkeypatch.setattr(main, '_last_ingest_completed_at', None)
+    monkeypatch.setattr(main, '_schedule_general_ingest', lambda: scheduled.append(True))
+    monkeypatch.setattr(main, '_schedule_story_buffer_prewarm', lambda *a: None)
+    client = TestClient(main.app)
+    response = client.get('/news')
+    assert scheduled == [True]
+    assert response.headers['x-refresh-pending'] == 'true'
+    assert response.headers['cache-control'] == 'no-store'
+    assert response.json()['articles'][0]['title'] == article['title']
+    monkeypatch.setattr(main, '_last_ingest_completed_at', datetime.now(timezone.utc).isoformat())
+    response = client.get('/news')
+    assert response.headers['x-refresh-pending'] == 'false'
+    assert len(scheduled) == 1
+
+
+def test_failed_source_check_does_not_mark_feed_fresh(article, monkeypatch):
+    import main
+    db.save_news_items([article])
+    monkeypatch.setattr(main, '_last_ingest_completed_at', None)
+    monkeypatch.setattr(main, '_rerank_general_articles', lambda: {})
+    monkeypatch.setattr(main, 'fetch_general_feeds_with_diagnostics', lambda: ([], {'feeds_fetched_ok': 0}))
+    assert main._run_background_general_merge()['ok'] is False
+    assert main._general_feed_is_stale()
+    assert db.count_articles() == 1
+
+
+def test_empty_local_fetch_preserves_existing_news(article, monkeypatch):
+    import main
+    db.save_local_news_items([article], 'Ottawa', 'Ontario')
+    monkeypatch.setattr(main, 'fetch_local_feeds', lambda *a: [])
+    with pytest.raises(RuntimeError):
+        main._run_ingest_local('Ottawa', 'Ontario')
+    assert db.count_local_articles('Ottawa', 'Ontario') == 1
+
+
+def test_general_refresh_coalesces_requests(monkeypatch):
+    import main
+    from types import SimpleNamespace
+    starts = []
+    monkeypatch.setattr(main, '_general_ingest_scheduled', False)
+    monkeypatch.setattr(main, '_general_last_attempt', float('-inf'))
+    monkeypatch.setattr(main.threading, 'Thread', lambda **kw: SimpleNamespace(start=lambda: starts.append(kw)))
+    assert main._schedule_general_ingest()
+    assert not main._schedule_general_ingest()
+    assert len(starts) == 1

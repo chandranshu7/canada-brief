@@ -83,6 +83,7 @@ export async function fetchNewsPage(options: {
 
   const base = DEFAULT_BASE.replace(/\/$/, "");
   const params = new URLSearchParams();
+  params.set("v", "3"); // Bypass responses cached before freshness checks shipped.
   params.set("page", String(page));
   params.set("page_size", String(pageSize));
   params.set("mode", mode);
@@ -102,7 +103,7 @@ export async function fetchNewsPage(options: {
 
   const url = `${base}/news?${params.toString()}`;
   const res = await fetch(url, {
-    cache: refresh ? "no-store" : "default",
+    cache: "no-store",
     signal: options.signal
       ? AbortSignal.any([options.signal, AbortSignal.timeout(15_000)])
       : AbortSignal.timeout(15_000),
@@ -167,9 +168,8 @@ export async function fetchDailyBrief(
   apiBase?: string,
 ): Promise<DailyBriefResponse> {
   const base = (apiBase ?? DEFAULT_BASE).replace(/\/$/, "");
-  // Versioned once after the ranking-cache migration so browsers bypass any older
-  // five-minute response stored under the unversioned URL.
-  const res = await fetch(`${base}/daily-brief?v=2`, { cache: "default", signal: AbortSignal.timeout(15_000) });
+  // Bypass older CDN responses from before no-store freshness checks.
+  const res = await fetch(`${base}/daily-brief?v=3`, { cache: "no-store", signal: AbortSignal.timeout(15_000) });
   if (!res.ok) {
     throw new Error(`Failed to load Daily Brief (${res.status})`);
   }

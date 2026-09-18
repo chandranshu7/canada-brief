@@ -89,7 +89,7 @@ from services.summarize import display_summary_for_response
 # capping requests below the client's page size breaks pagination accounting.
 PAGE_SIZE = 15
 TOP_STORIES_LIMIT = 3
-LOCAL_INGEST_MAX_AGE_SEC = int(os.environ.get("LOCAL_INGEST_MAX_AGE_SEC", "900"))
+LOCAL_INGEST_MAX_AGE_SEC = int(os.environ.get("LOCAL_INGEST_MAX_AGE_SEC", "60"))
 NEWS_CACHE_MAX_AGE_SEC = int(os.environ.get("NEWS_CACHE_MAX_AGE_SEC", "30"))
 DAILY_BRIEF_CACHE_MAX_AGE_SEC = int(
     os.environ.get("DAILY_BRIEF_CACHE_MAX_AGE_SEC", "300")
@@ -254,11 +254,19 @@ _last_ingest_completed_at: Optional[str] = None
 _background_ingest_lock = threading.Lock()
 _general_ingest_schedule_lock = threading.Lock()
 _general_ingest_scheduled = False
+_general_last_attempt = float("-inf")
+GENERAL_INGEST_MAX_AGE_SEC = max(1, int(os.environ.get("GENERAL_INGEST_MAX_AGE_SEC", "60")))
 _local_ingest_lock = threading.Lock()
 _local_ingest_scopes: set[tuple[str, str]] = set()
 # Background merge ingest: every ~2.5 minutes for fresher Canada Brief (env override).
 INGEST_INTERVAL_SEC = int(os.environ.get("INGEST_INTERVAL_SEC", "150"))
 RERANK_MIN_SCORE_DELTA = float(os.environ.get("RERANK_MIN_SCORE_DELTA", "0.05"))
+
+
+def _general_feed_is_stale() -> bool:
+    """Use upstream check time, not article timestamps or summarization updates."""
+    checked = _parse_iso_utc(_last_ingest_completed_at or "")
+    return checked is None or (datetime.now(timezone.utc) - checked).total_seconds() >= GENERAL_INGEST_MAX_AGE_SEC
 
 
 def _rerank_general_articles() -> Dict[str, Any]:
@@ -298,6 +306,8 @@ def _run_background_general_merge() -> Dict[str, Any]:
             rerank_diag = {"scanned": 0, "updated": 0, "error": str(e)[:500]}
         try:
             raw_items, fetch_diag = fetch_general_feeds_with_diagnostics()
+            if not fetch_diag.get("feeds_fetched_ok", 0):
+                raise RuntimeError("No news sources could be reached; keeping existing stories")
             clustered = cluster_articles(raw_items)
             now = datetime.now(timezone.utc).isoformat()
             prefer_ai = bool(get_openai_api_key())
@@ -743,6 +753,8 @@ def _run_ingest_local(city: str, province: str) -> tuple[int, int, int, float]:
     """
     t0 = time.time()
     raw_items = fetch_local_feeds(city, province)
+    if not raw_items:
+        raise RuntimeError("No local stories returned; keeping existing stories")
     n_ingress = len(raw_items)
     clustered = cluster_articles(raw_items)
     n_cluster = len(clustered)
@@ -827,10 +839,13 @@ def _background_general_ingest_worker() -> None:
 
 def _schedule_general_ingest() -> bool:
     """Start at most one request-triggered general ingest."""
-    global _general_ingest_scheduled
+    global _general_ingest_scheduled, _general_last_attempt
     with _general_ingest_schedule_lock:
         if _general_ingest_scheduled or _background_ingest_lock.locked():
             return False
+        if time.monotonic() - _general_last_attempt < 30:
+            return False
+        _general_last_attempt = time.monotonic()
         _general_ingest_scheduled = True
     threading.Thread(target=_background_general_ingest_worker, daemon=True).start()
     print("[ingest] general background scheduled")
@@ -943,10 +958,10 @@ def get_news(
             f"(max_age_s={LOCAL_INGEST_MAX_AGE_SEC})"
         )
         _schedule_local_ingest(city_clean or "", province_clean or "")
-    elif count_articles() == 0:
-        refresh_mode = "cold_start_general_background"
+    elif not need_local and (_general_feed_is_stale() or count_articles() == 0):
+        refresh_mode = "stale_general_background"
         refresh_pending = True
-        print("[/news] DB empty — scheduling background general ingest")
+        print("[/news] general feed stale/empty — scheduling background ingest")
         _schedule_general_ingest()
     else:
         refresh_mode = "read"
@@ -1209,11 +1224,7 @@ def get_news(
         story_cursor, total, city_clean, province_clean, mode_clean
     )
 
-    cache_control = (
-        "no-store"
-        if refresh or pending_on_page > 0 or refresh_pending
-        else _public_cache_control(NEWS_CACHE_MAX_AGE_SEC)
-    )
+    cache_control = "no-store"
     return JSONResponse(
         content=jsonable_encoder(payload),
         headers={
@@ -1234,10 +1245,7 @@ def daily_brief():
     return JSONResponse(
         content=jsonable_encoder(payload),
         headers={
-            "Cache-Control": _public_cache_control(
-                NEWS_CACHE_MAX_AGE_SEC,
-                shared_max_age=DAILY_BRIEF_CACHE_MAX_AGE_SEC,
-            )
+            "Cache-Control": "no-store"
         },
     )
 

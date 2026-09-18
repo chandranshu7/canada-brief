@@ -101,3 +101,12 @@ If the key is missing or the API errors, summaries use a local fallback.
 ## License
 
 Use freely for learning and portfolio demos; respect the terms of the underlying news sources and OpenAI.
+
+
+## Feed freshness
+
+Each page visit requests the current feed without browser/CDN response caching. Server-rendered stories remain visible while the client checks for updates. The client checks again every 60 seconds while visible, and when returning to the tab (focus events within five seconds are coalesced). Pending ingestion is polled every four seconds for up to one minute; failures keep previously loaded stories and show a retry message. The daily brief reloads after the feed check finishes.
+
+National feed requests trigger a background source check when the last successful check is older than `GENERAL_INGEST_MAX_AGE_SEC` (default 60 seconds). Local scopes use `LOCAL_INGEST_MAX_AGE_SEC` (default 60 seconds). Concurrent national requests share an in-process job, with a 30-second retry cooldown. The existing periodic ingestion loop remains a fallback. Failed national source checks do not count as fresh, and empty local fetches cannot erase existing news.
+
+Freshness depends on publisher RSS availability and fetch duration; this is not an instantaneous breaking-news guarantee. Job coordination is per backend process; multiple worker deployments may perform duplicate upstream checks. Deploy both frontend and backend to enable this behavior.

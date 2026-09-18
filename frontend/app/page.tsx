@@ -1,7 +1,7 @@
 import { NewsFeed } from "@/components/NewsFeed";
 import { DEFAULT_PAGE_SIZE, fetchNewsPage } from "@/lib/api";
 
-export const revalidate = 30;
+export const dynamic = "force-dynamic";
 
 export default async function Home() {
   let initialPage = null;

@@ -102,6 +102,7 @@ export function NewsFeed({ initialPage = null }: NewsFeedProps) {
   const [seenReady, setSeenReady] = useState(false);
 
   const [reloadNonce, setReloadNonce] = useState(0);
+  const [briefRevision, setBriefRevision] = useState(0);
 
   const [feedMode, setFeedMode] = useState<FeedMode>(
     DEFAULT_APP_PREFERENCES.feedMode,
@@ -143,7 +144,6 @@ export function NewsFeed({ initialPage = null }: NewsFeedProps) {
   const loadMoreInFlightRef = useRef<Promise<Article[]> | null>(null);
   const localRefreshPollRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const localRefreshPollCountRef = useRef(0);
-  const initialServerPagePendingRef = useRef(Boolean(initialPage));
 
   useEffect(() => {
     poolRef.current = pool;
@@ -285,6 +285,7 @@ export function NewsFeed({ initialPage = null }: NewsFeedProps) {
       setPool(initialDeduped.items);
       setTotalRows(result.totalCount);
       setRefreshPending(result.refreshPending);
+      if (!result.refreshPending) setBriefRevision((n) => n + 1);
       nextPageRef.current = 2;
 
       if (localRefreshPollRef.current !== null) {
@@ -420,20 +421,6 @@ export function NewsFeed({ initialPage = null }: NewsFeedProps) {
 
   useEffect(() => {
     if (!prefsHydrated) return;
-    if (initialServerPagePendingRef.current) {
-      initialServerPagePendingRef.current = false;
-      if (
-        feedModeRef.current === "general" &&
-        !initialPage?.refreshPending &&
-        !debouncedSearch.trim()
-      ) {
-        loadedScope.current = `${prefKey}|${debouncedSearch.trim()}`;
-        debugFeedState("using server-prefetched initial page", {
-          articles: poolRef.current.length,
-        });
-        return;
-      }
-    }
     void loadInitial();
     return () => {
       initialController.current?.abort();
@@ -441,6 +428,29 @@ export function NewsFeed({ initialPage = null }: NewsFeedProps) {
       requestGeneration.current += 1;
     };
   }, [loadInitial, prefsHydrated, debouncedSearch, prefKey, initialPage?.refreshPending]);
+
+  // Refresh on return (including browser back/forward cache), and while visible.
+  // Coalesce focus + visibility events and leave in-flight requests/polls alone.
+  useEffect(() => {
+    if (!prefsHydrated) return;
+    let lastCheck = Date.now();
+    const check = () => {
+      if (document.visibilityState === "hidden" || initialLoading || loadingMore || refreshPending) return;
+      if (Date.now() - lastCheck < 5_000) return;
+      lastCheck = Date.now();
+      setReloadNonce((n) => n + 1);
+    };
+    const timer = window.setInterval(check, 60_000);
+    window.addEventListener("focus", check);
+    window.addEventListener("pageshow", check);
+    document.addEventListener("visibilitychange", check);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", check);
+      window.removeEventListener("pageshow", check);
+      document.removeEventListener("visibilitychange", check);
+    };
+  }, [prefsHydrated, initialLoading, loadingMore, refreshPending]);
 
   const markSeen = useCallback((link: string) => {
     const key = normalizeArticleLink(link);
@@ -644,7 +654,7 @@ export function NewsFeed({ initialPage = null }: NewsFeedProps) {
   const feedReady =
     seenReady && (!initialLoading || displayPool.length > 0);
 
-  const isFeedRefreshing = initialLoading && displayPool.length > 0;
+  const isFeedRefreshing = (initialLoading || refreshPending) && displayPool.length > 0;
   const showInitialSkeleton =
     (initialLoading || refreshPending) &&
     displayPool.length === 0 &&
@@ -778,7 +788,7 @@ export function NewsFeed({ initialPage = null }: NewsFeedProps) {
               !debouncedSearch.trim() && (
                 <DailyBriefCard
                   apiBaseUrl={API_HINT.replace(/\/$/, "")}
-                  reloadNonce={reloadNonce}
+                  reloadNonce={briefRevision}
                   onArticleOpen={handleOpenArticle}
                 />
               )}

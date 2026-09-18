@@ -72,3 +72,27 @@ test('local preferences do not show the prefetched national feed while loading',
  await act(async()=>resolve(result('Local story')));
  expect(screen.getByRole('button',{name:'Local story',exact:true})).toBeInTheDocument();
 });
+
+test('server-prefetched stories stay visible until the fresh visit request completes',async()=>{
+ let resolve:any;mockFetch.mockImplementation(()=>new Promise(r=>{resolve=r;}));
+ render(<NewsFeed initialPage={result('Cached story')}/>);
+ await waitFor(()=>expect(resolve).toBeTypeOf('function'));
+ expect(screen.getByRole('button',{name:'Cached story',exact:true})).toBeInTheDocument();
+ await act(async()=>resolve(result('Fresh story',2)));
+ expect(screen.getByRole('button',{name:'Fresh story',exact:true})).toBeInTheDocument();
+ expect(screen.queryByRole('button',{name:'Cached story',exact:true})).not.toBeInTheDocument();
+});
+
+test('returning to the tab fetches updates and coalesces duplicate focus events',async()=>{
+ mockFetch.mockResolvedValue(result());render(<NewsFeed/>);
+ await screen.findByRole('button',{name:'Original',exact:true});
+ const clock=vi.spyOn(Date,'now').mockReturnValue(Date.now()+10_000);
+ const before=mockFetch.mock.calls.length;
+ mockFetch.mockResolvedValue(result('Updated',2));
+ fireEvent.focus(window);
+ await screen.findByRole('button',{name:'Updated',exact:true});
+ expect(mockFetch.mock.calls.length).toBe(before+1);
+ fireEvent.focus(window);
+ expect(mockFetch.mock.calls.length).toBe(before+1);
+ clock.mockRestore();
+});

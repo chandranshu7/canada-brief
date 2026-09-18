@@ -29,8 +29,8 @@ function BriefStoryImage({
         <span className="cb-art-caption">CANADA / IN FOCUS</span>
       </div>
     );
-  // eslint-disable-next-line @next/next/no-img-element
   return (
+    // eslint-disable-next-line @next/next/no-img-element
     <img
       className="cb-lead-image"
       src={src}
