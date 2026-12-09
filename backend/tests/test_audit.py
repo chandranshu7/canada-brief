@@ -335,3 +335,24 @@ def test_topic_headline_beats_generic_canada_section():
     assert cat("Carney won't attend Modi's Toronto stadium rally") == "Politics"
     assert cat("Spotify cuts about 400 jobs") == "Business"
     assert cat("Gus the tortoise is back at the museum") == "Canada"
+
+
+def test_merge_backfills_unusable_photo_but_keeps_good_ones(article):
+    stock = "https://images.unsplash.com/photo-1504711434969-e33886168f5c?w=1200"
+    real = "https://i.cbc.ca/1.2/real.jpg"
+    other = {**article, "link": "https://example.com/other", "title": "Other story", "image_url": real}
+    db.merge_news_articles([{**article, "image_url": stock}, other])
+
+    # Same stories come back: the stock image is replaced, a Google logo never is,
+    # and a story that already has a real photo keeps it.
+    assert db.merge_news_articles([
+        {**article, "image_url": "https://lh3.googleusercontent.com/logo=s0"},
+        {**other, "image_url": "https://i.cbc.ca/1.2/different.jpg"},
+    ])[1]["merge_images_backfilled"] == 0
+    inserted, diag = db.merge_news_articles([{**article, "image_url": real}])
+    assert (inserted, diag["merge_images_backfilled"]) == (0, 1)
+
+    with db.get_engine().connect() as conn:
+        images = dict(conn.execute(text("SELECT link, image_url FROM news")).fetchall())
+    assert images[article["link"]] == real
+    assert images[other["link"]] == real
