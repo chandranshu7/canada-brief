@@ -29,7 +29,7 @@
 
 ## How it works
 
-1. **Fetch** — National mode reads national and major regional feeds (`source_registry.py`) plus Google News searches into `news`. Local mode reads the city's own feeds, then its province, then national feeds (`local_source_config.py`) into `news_local`, so other cities' stories are never mixed in. Ingest runs in the background: every `INGEST_INTERVAL_SEC`, and when a request finds the data stale.
+1. **Fetch** — National mode reads national and major regional feeds (`source_registry.py`) plus Google News searches into `news`. Local mode reads the city's own feeds, then its province, then national feeds (`local_source_config.py`) into `news_local`, so other cities' stories are never mixed in. National stories are refreshed in the background every `INGEST_INTERVAL_SEC` and when a request finds them stale; a city's stories are refreshed when someone opens that city and its data is stale.
 2. **Select** — Non-Canadian stories are dropped. Local mode takes the city's own stories first, and Google News items (headline only, no photo) fill at most 35% of each batch.
 3. **Photos** — Each story's photo comes from its feed or the article page's `og:image`. Stories without a real photo show as text-only cards; stock images and Google logos are never used.
 4. **Cluster** — The same story from different outlets is grouped by headline similarity, with optional OpenAI embeddings for close calls.
@@ -74,7 +74,7 @@ uvicorn main:app --reload --port 8000
 ```
 
 - API: <http://localhost:8000> — interactive docs at <http://localhost:8000/docs>
-- `GET /news` — paginated feed (`page`, `page_size`, `mode=general|local`, `city`, `province`, `q`); total count in `X-Total-Count`, `X-Refresh-Pending: true` while a first ingest is running
+- `GET /news` — paginated feed. Parameters: `page`, `page_size` (max 15), `mode` (`general` or `local`), `city` and `province` for Local mode, `q` to search. The total number of stories is in the `X-Total-Count` header; `X-Refresh-Pending: true` means the data was stale and a refresh has started in the background, so the client should check again shortly
 - `GET /daily-brief` — the day's top five stories
 - `GET /health` — health check
 - `POST /ingest/run` — on-demand national ingest (see Operations)
@@ -90,7 +90,7 @@ npm install --prefix frontend
 npm run dev
 ```
 
-Open <http://localhost:3000>. Point `NEXT_PUBLIC_API_URL` at your API if it is not `http://localhost:8000`. It is read at build time, so rebuild after changing it.
+Open <http://localhost:3000>. Point `NEXT_PUBLIC_API_URL` at your API if it is not `http://localhost:8000`. It is read when the app starts or is built, so restart `npm run dev` (or rebuild) after changing it.
 
 ## Tests
 
@@ -99,10 +99,12 @@ pip install -r backend/requirements-dev.txt
 python -m pytest backend/tests -q        # backend
 npm test --prefix frontend               # frontend unit tests (Vitest)
 npm run lint --prefix frontend
-npm run test:e2e --prefix frontend       # Playwright; run `npm run build --prefix frontend` first
+npm run build --prefix frontend && npm run test:e2e --prefix frontend   # Playwright
 ```
 
-CI (`.github/workflows/test.yml`) runs the backend tests and the frontend tests and build on every push and pull request.
+The Playwright tests start the built app on port 3100, mock the API, and use the locally installed Chrome; no backend is needed.
+
+CI (`.github/workflows/test.yml`) runs the backend tests, the frontend unit tests and the frontend build on every push and pull request. Lint and Playwright are not run in CI.
 
 ## OpenAI (optional)
 
@@ -119,37 +121,47 @@ Backend settings, all optional (see `backend/.env.example`):
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `DATABASE_URL` | SQLite file | PostgreSQL connection string |
-| `OPENAI_API_KEY`, `OPENAI_MODEL` | unset | OpenAI summaries and embeddings |
+| `OPENAI_API_KEY` | unset | Turns on OpenAI summaries and embeddings |
+| `OPENAI_MODEL` | `gpt-4.1-mini` | Model for summaries |
 | `INGEST_TOKEN` | unset | Enables `POST /ingest/run` |
 | `RETENTION_DAYS` | `7` | Days of national stories kept |
 | `INGEST_INTERVAL_SEC` | `150` | Background national ingest interval |
-| `GENERAL_INGEST_MAX_AGE_SEC`, `LOCAL_INGEST_MAX_AGE_SEC` | `60` | Age after which a request triggers a background refresh |
+| `GENERAL_INGEST_MAX_AGE_SEC` | `60` | Age of the last successful national check after which a request starts a refresh |
+| `LOCAL_INGEST_MAX_AGE_SEC` | `60` | Same for a city's stories (values below 60 are treated as 60) |
 | `GOOGLE_NEWS_MAX_SHARE` | `0.35` | Max share of an ingest batch from Google News |
 | `IMAGE_FETCH_WORKERS` | `8` | Parallel article-page fetches for photos |
-| `DAILY_BRIEF_CACHE_TTL_SEC` | `120` | Server cache for the daily brief |
+| `DAILY_BRIEF_CACHE_TTL_SEC` | `120` | How long the API reuses a computed daily brief |
+| `OPENAI_EMBEDDING_MODEL` | `text-embedding-3-small` | Embedding model for story grouping |
+| `OPENAI_TIMEOUT_SECONDS` | `10` | Timeout for OpenAI calls |
 
-Frontend: `NEXT_PUBLIC_API_URL` (default `http://localhost:8000`).
+Frontend: `NEXT_PUBLIC_API_URL`, the backend's URL (default `http://localhost:8000`).
+
+## Deployment
+
+- **Backend (Render or any Python host):** root directory `backend`, build with `pip install -r requirements.txt`, start with `uvicorn main:app --host 0.0.0.0 --port $PORT`. Set `DATABASE_URL` to a PostgreSQL database; the tables are created on first start. Each process runs its own background refresh loop; on PostgreSQL a lock keeps them from refreshing at the same time, but one process is enough.
+- **Frontend (Vercel):** root directory `frontend`. Set `NEXT_PUBLIC_API_URL` to the backend URL and redeploy whenever it changes, because it is built into the app.
+
+## Feed freshness
+
+- **First load:** the home page is rendered on the server with the first page of stories and the daily brief already in it. Those two responses are reused for up to 30 seconds and refreshed in the background, so the page appears at once even when the API is slow or waking up. The API's own responses are never cached by a CDN.
+- **In the browser:** after loading, the app checks for new stories straight away, then every 60 seconds while the tab is visible and whenever you return to the tab (at most once every 5 seconds). If a refresh is running on the server, it checks again every 4 seconds for up to a minute. If a check fails, the stories already on screen stay and a retry message appears. The daily brief reloads after each successful check.
+- **On the server:** a national request starts a background refresh when the last successful check is older than `GENERAL_INGEST_MAX_AGE_SEC`; a failed check doesn't count. Only one national refresh runs at a time, with at least 30 seconds between request-triggered attempts, and the `INGEST_INTERVAL_SEC` loop runs regardless. A city's stories refresh on the same rule with `LOCAL_INGEST_MAX_AGE_SEC`, and a refresh that returns no stories leaves the existing ones in place.
+- **Several servers:** on PostgreSQL each refresh takes a database lock, so two processes never refresh the same feed at the same time.
+
+Stories are only as fresh as the publishers' RSS feeds; this is not a breaking-news service.
+
+## Operations
+
+- **Retention:** after each national refresh, national stories not updated for `RETENTION_DAYS` (default 7) are deleted. A city's stories are replaced as a whole on each refresh, so they don't accumulate.
+- **Local mode** only accepts city/province pairs listed in `data/canadian_cities.json`; anything else is served the national feed.
+- **`POST /ingest/run`** runs a national ingest on demand. It requires an `X-Ingest-Token` header matching `INGEST_TOKEN` and returns 404 when `INGEST_TOKEN` is unset.
+- **Schema:** startup adds missing columns but never drops tables; if the schema still doesn't match, the backend refuses to start so it can be fixed by hand.
 
 ## Future improvements
 
 - Accounts to sync saved stories and preferences across devices
 - Summaries for Google News items, which arrive as headlines only
 - Docker Compose for one-command local runs
-
-## Feed freshness
-
-The server render reuses the last good first page and daily brief for up to 30 seconds (refreshed in the background), so the page appears immediately even when the API is slow or cold; the API itself is never CDN-cached. Server-rendered stories remain visible while the client checks for updates. The client checks again every 60 seconds while visible, and when returning to the tab (focus events within five seconds are coalesced). Pending ingestion is polled every four seconds for up to one minute; failures keep previously loaded stories and show a retry message. The daily brief reloads after the feed check finishes.
-
-National feed requests trigger a background source check when the last successful check is older than `GENERAL_INGEST_MAX_AGE_SEC` (default 60 seconds). Local scopes use `LOCAL_INGEST_MAX_AGE_SEC` (default 60 seconds). Concurrent national requests share an in-process job, with a 30-second retry cooldown. The existing periodic ingestion loop remains a fallback. Failed national source checks do not count as fresh, and empty local fetches cannot erase existing news.
-
-Freshness depends on publisher RSS availability and fetch duration; this is not an instantaneous breaking-news guarantee. On PostgreSQL, ingests take an advisory lock, so multiple workers or instances never ingest the same feed at once (they may still schedule redundant checks). Deploy both frontend and backend to enable this behavior.
-
-## Operations
-
-- **Retention:** after each national ingest, `news` rows older than `RETENTION_DAYS` (default 7) are deleted.
-- **Local mode** only accepts city/province pairs listed in `data/canadian_cities.json`; anything else is served the national feed.
-- **`POST /ingest/run`** runs a national ingest on demand. It requires an `X-Ingest-Token` header matching `INGEST_TOKEN` and returns 404 when `INGEST_TOKEN` is unset.
-- **Schema:** startup adds missing columns but never drops tables; if the schema still doesn't match, the backend refuses to start so it can be fixed by hand.
 
 ## License
 
