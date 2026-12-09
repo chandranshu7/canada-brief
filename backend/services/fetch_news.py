@@ -1064,6 +1064,22 @@ def _maybe_log_cbc_source_debug(
     )
 
 
+def _google_news_publisher(entry, link: str) -> str:
+    """Publisher name from a Google News item's <source> tag ('' for other feeds)."""
+    if not _is_google_news_bridge_url(link):
+        return ""
+    src = entry.get("source") or {}
+    return (src.get("title") or "").strip() if hasattr(src, "get") else ""
+
+
+def _strip_publisher_suffix(title: str, publisher: str) -> str:
+    """'Headline - Publisher' -> 'Headline' (Google News appends the outlet to every title)."""
+    suffix = f" - {publisher}"
+    if publisher and title.endswith(suffix):
+        return title[: -len(suffix)].strip() or title
+    return title
+
+
 def _parse_feed_response(
     source_name: str,
     _feed_url: str,
@@ -1087,8 +1103,15 @@ def _parse_feed_response(
                 continue
 
             published_dt, published_str = _extract_published(entry)
+            publisher = _google_news_publisher(entry, link)
+            if publisher:
+                # Keep the outlet out of the title: it breaks duplicate clustering
+                # ("... - CBC" vs "... - CTV") and repeats the source line.
+                title = _strip_publisher_suffix(title, publisher)
             headline = title or link
-            article_text = _entry_text_for_summary(entry)
+            # Google News descriptions are just "headline + outlet" (or a list of
+            # related headlines), never real article text.
+            article_text = "" if publisher else _entry_text_for_summary(entry)
             # Summary filled once after clustering in ingest (deterministic; no AI).
             summary = ""
             region = infer_region(headline, article_text)
@@ -1110,7 +1133,7 @@ def _parse_feed_response(
             video_url = extract_video_url(entry_html_content, link) or ""
 
             feed_label = specific_source_label(source_name)
-            label = refine_article_source(link, feed_label)
+            label = publisher or refine_article_source(link, feed_label)
             source_group = infer_source_group(label)
             if label.lower().startswith("cbc"):
                 source_group = "CBC"

@@ -46,10 +46,9 @@ export function FeedCard({
             {followTopicBadge ? ` · ${followTopicBadge}` : ""}
           </p>
           <h3 className="font-display">{article.title}</h3>
-          <p className="cb-story-summary">
-            {article.summary ||
-              "Summary unavailable. Open the full article for details."}
-          </p>
+          {article.summary ? (
+            <p className="cb-story-summary">{article.summary}</p>
+          ) : null}
           <p className="cb-story-meta">
             <span>{source}</span>
             {isMultiSourceCluster(article) && (

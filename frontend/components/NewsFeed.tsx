@@ -904,11 +904,19 @@ export function NewsFeed({ initialPage = null }: NewsFeedProps) {
         )}
 
         {feedReady && !error && emptyPool && showFeedList && (
-          <FeedEmptyState
-            title="No stories yet"
-            description="Check back soon — new headlines will appear when the feed updates."
-            variant="muted"
-          />
+          debouncedSearch.trim() ? (
+            <FeedEmptyState
+              title="No matches"
+              description={`Nothing found for “${debouncedSearch.trim()}”. Try a different word or a broader topic.`}
+              variant="muted"
+            />
+          ) : (
+            <FeedEmptyState
+              title="No stories yet"
+              description="Check back soon — new headlines will appear when the feed updates."
+              variant="muted"
+            />
+          )
         )}
 
         {noMatches && showFeedList && (

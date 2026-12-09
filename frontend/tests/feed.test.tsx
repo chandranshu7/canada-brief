@@ -96,3 +96,12 @@ test('returning to the tab fetches updates and coalesces duplicate focus events'
  expect(mockFetch.mock.calls.length).toBe(before+1);
  clock.mockRestore();
 });
+
+test('a search with no results says so instead of "No stories yet"',async()=>{
+ mockFetch.mockImplementation(async options=>options.search?{articles:[],totalCount:0,page:1,pageSize:15,refreshPending:false}:result());
+ render(<NewsFeed/>);
+ await screen.findByRole('button',{name:'Original'});
+ fireEvent.change(screen.getByLabelText('Search'),{target:{value:'zzqx'}});
+ expect(await screen.findByText('No matches')).toBeInTheDocument();
+ expect(screen.queryByText('No stories yet')).not.toBeInTheDocument();
+});

@@ -19,9 +19,10 @@ _OPENAI_TIMEOUT_S = float(os.environ.get("OPENAI_TIMEOUT_SECONDS", "10"))
 _OPENAI_MODEL = (os.environ.get("OPENAI_MODEL") or "gpt-4.1-mini").strip()
 
 
-def _is_google_news_source(source: Optional[str]) -> bool:
+def _is_google_news_source(source: Optional[str], link: Optional[str] = None) -> bool:
+    """Google News items keep the publisher as `source`, so check the link too."""
     s = (source or "").strip().lower()
-    return "google news" in s
+    return "google news" in s or "news.google.com" in (link or "").lower()
 
 
 def _extract_publisher_url_from_google_html(html: str) -> str:
@@ -105,7 +106,7 @@ def _maybe_enrich_excerpt(
         return ex
 
     # Google RSS often contains headline + outlet only; try publisher meta description.
-    if _is_google_news_source(source) and article_link:
+    if _is_google_news_source(source, article_link) and article_link:
         resolved = _resolve_article_url(article_link)
         desc = _fetch_page_description(resolved)
         if desc:
@@ -565,12 +566,14 @@ def display_summary_for_response(
     ex = (rss_excerpt or "").strip() if rss_excerpt else ""
     st = (summary_status or "pending").strip().lower()
 
-    if raw and st in ("ready", "failed"):
-        out = clamp_summary_display(raw)
-        if out:
-            return out, "stored"
-
-    out, src = deterministic_summary_for_article(t, ex if ex else None)
+    stored = clamp_summary_display(raw) if raw and st in ("ready", "failed") else ""
+    if stored:
+        out, src = stored, "stored"
+    else:
+        out, src = deterministic_summary_for_article(t, ex if ex else None)
+    # A "summary" that only repeats the headline adds noise; the client hides empty ones.
+    if not out or is_summary_redundant_with_title(out, t):
+        return "", "redundant_with_title"
     return out, src
 
 

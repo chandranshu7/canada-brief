@@ -245,3 +245,28 @@ def test_init_db_never_drops_on_schema_mismatch(article, monkeypatch):
     with pytest.raises(RuntimeError):
         db.init_db()
     assert db.count_articles() == 1
+
+
+def test_google_news_publisher_is_source_and_dupes_cluster(monkeypatch):
+    from services import fetch_news
+    from services.story_clustering import cluster_articles
+    monkeypatch.setattr(fetch_news.requests, 'get', lambda *a, **k: (_ for _ in ()).throw(RuntimeError('offline')))
+    item = '''<item><title>Bank of Canada expected to pause in 2027 after back-to-back rate hikes - {pub}</title>
+      <link>https://news.google.com/rss/articles/{n}</link><pubDate>Wed, 09 Dec 2026 20:05:34 GMT</pubDate>
+      <description>&lt;a href="x"&gt;Bank of Canada expected to pause&lt;/a&gt; {pub}</description>
+      <source url="https://example.com">{pub}</source></item>'''
+    rss = ('<rss version="2.0"><channel><title>G</title>' + item.format(pub='Yahoo! Finance Canada', n=1)
+           + item.format(pub='thecanadianpressnews.ca', n=2) + '</channel></rss>').encode()
+    rows = fetch_news._parse_feed_response('Google News — Canada', 'https://news.google.com/rss', rss)
+    assert [r['title'] for r in rows] == ['Bank of Canada expected to pause in 2027 after back-to-back rate hikes'] * 2
+    assert [r['source'] for r in rows] == ['Yahoo! Finance Canada', 'thecanadianpressnews.ca']
+    assert all(r['rss_excerpt'] == '' for r in rows)
+    assert len(cluster_articles(rows)) == 1
+
+
+def test_summary_that_repeats_title_is_dropped():
+    from services.summarize import display_summary_for_response
+    title = 'Bank of Canada raises key interest rate to 2.75%'
+    assert display_summary_for_response(title=title, summary=title + ' CBC.', rss_excerpt=None, summary_status='ready')[0] == ''
+    real = 'The central bank raised rates for a second straight meeting, citing inflation at 3.1 per cent.'
+    assert display_summary_for_response(title=title, summary=real, rss_excerpt=None, summary_status='ready')[0] == real

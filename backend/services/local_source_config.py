@@ -52,12 +52,12 @@ CITY_LOCAL_SLUGS: Dict[str, LocalFeedSlugs] = {
     "ottawa": LocalFeedSlugs("ottawa", "ottawa", "ottawa"),
     "toronto": LocalFeedSlugs("toronto", "toronto", "toronto"),
     "montreal": LocalFeedSlugs("montreal", "montreal", "montreal"),
-    "vancouver": LocalFeedSlugs("vancouver", "vancouver", "vancouver"),
+    "vancouver": LocalFeedSlugs("britishcolumbia", "bc", "vancouver"),
     "calgary": LocalFeedSlugs("calgary", "calgary", "calgary"),
     "edmonton": LocalFeedSlugs("edmonton", "edmonton", "edmonton"),
-    "winnipeg": LocalFeedSlugs("winnipeg", "winnipeg", "winnipeg"),
-    "halifax": LocalFeedSlugs("halifax", "halifax", "halifax"),
-    "regina": LocalFeedSlugs("regina", "regina", "regina"),
+    "winnipeg": LocalFeedSlugs("manitoba", "winnipeg", "winnipeg"),
+    "halifax": LocalFeedSlugs("novascotia", "halifax", "halifax"),
+    "regina": LocalFeedSlugs("saskatchewan", "regina", "regina"),
     "saskatoon": LocalFeedSlugs("saskatoon", "saskatoon", "saskatoon"),
 }
 
