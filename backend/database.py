@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import json
 import os
-from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from sqlalchemy import (
     Column,
@@ -268,25 +269,55 @@ def init_db() -> None:
             _try_unique_news_link_index(conn)
         _ensure_read_indexes(conn)
 
-    if _schema_ok(engine):
-        print("[db] news + news_local table schemas OK")
-        return
-
-    print("[db] Recreating news + news_local tables (simple MVP reset for schema)")
-    with engine.begin() as conn:
-        conn.execute(text("DROP TABLE IF EXISTS news_local"))
-        conn.execute(text("DROP TABLE IF EXISTS news"))
-        metadata.create_all(conn)
-        _try_unique_news_link_index(conn)
-        _ensure_read_indexes(conn)
-    print("[db] Created news and news_local tables")
+    if not _schema_ok(engine):
+        # Never drop tables automatically: a production schema mismatch must be fixed by hand.
+        raise RuntimeError(
+            "news/news_local schema does not match ARTICLE_COLUMNS after migration; "
+            "fix the schema manually (no data was changed)"
+        )
+    print("[db] news + news_local table schemas OK")
 
 
-def clear_articles() -> None:
-    """Delete all articles from the news table."""
+@contextmanager
+def cross_process_lock(name: str) -> Iterator[bool]:
+    """
+    Yield True if this process got the named lock, False if another process holds it.
+    PostgreSQL: session advisory lock, so several workers/instances never ingest at once.
+    SQLite: always True (local dev is a single process).
+    """
     engine = get_engine()
-    with engine.begin() as conn:
-        conn.execute(text("DELETE FROM news"))
+    if engine.dialect.name != "postgresql":
+        yield True
+        return
+    with engine.connect() as conn:
+        got = bool(
+            conn.execute(
+                text("SELECT pg_try_advisory_lock(hashtext(:k))"), {"k": name}
+            ).scalar()
+        )
+        conn.commit()
+        try:
+            yield got
+        finally:
+            if got:
+                conn.execute(text("SELECT pg_advisory_unlock(hashtext(:k))"), {"k": name})
+                conn.commit()
+
+
+def prune_old_articles(retention_days: int) -> int:
+    """
+    Delete `news` rows last updated more than `retention_days` ago (NULL counts as old).
+    last_updated_at is an ISO-8601 UTC string, so string comparison orders correctly.
+    """
+    # ponytail: a story pruned while still in an RSS feed is re-inserted as new; fine at 7d
+    # since feeds rarely carry week-old items. Track pruned links if that ever matters.
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=retention_days)).isoformat()
+    with get_engine().begin() as conn:
+        res = conn.execute(
+            text("DELETE FROM news WHERE COALESCE(last_updated_at, '') < :cutoff"),
+            {"cutoff": cutoff},
+        )
+    return int(res.rowcount or 0)
 
 
 def count_articles() -> int:
@@ -396,27 +427,6 @@ def _article_row_for_local_insert(a: Dict) -> Dict:
     base["scope_city"] = a.get("scope_city")
     base["scope_province"] = a.get("scope_province")
     return base
-
-
-def save_local_articles(articles: List[Dict], scope_city: str, scope_province: str) -> None:
-    """Insert into news_local (caller clears scope first)."""
-    if not articles:
-        return
-    sc = (scope_city or "").strip()
-    sp = (scope_province or "").strip()
-    prepared = []
-    for i, a in enumerate(articles):
-        row = dict(a)
-        row["scope_city"] = sc
-        row["scope_province"] = sp
-        if i == 0:
-            print(f"[db] local saved article keys: {sorted(row.keys())}")
-        prepared.append(_article_row_for_local_insert(row))
-
-    engine = get_engine()
-    with engine.begin() as conn:
-        print(f"[db] save_local_articles input_count={len(prepared)} scope={sc!r}/{sp!r}")
-        conn.execute(insert(news_local_table), prepared)
 
 
 def save_local_news_items(
@@ -673,27 +683,6 @@ def get_articles_page(
                 """
             ),
             {"lim": limit, "off": offset},
-        ).mappings().all()
-    return [_article_from_row(r) for r in rows]
-
-
-def get_articles_top(limit: int) -> List[Dict]:
-    """Highest-ranked stories (General feed order)."""
-    limit = max(0, min(int(limit), 10))
-    if limit == 0:
-        return []
-    cols = ", ".join(READ_COLUMNS)
-    engine = get_engine()
-    with engine.connect() as conn:
-        rows = conn.execute(
-            text(
-                f"""
-                SELECT {cols} FROM news
-                ORDER BY COALESCE(rank_score, 0) DESC, id DESC
-                LIMIT :lim
-                """
-            ),
-            {"lim": limit},
         ).mappings().all()
     return [_article_from_row(r) for r in rows]
 
@@ -1017,52 +1006,6 @@ def merge_news_articles(items: List[Dict]) -> Tuple[int, Dict[str, Any]]:
     return inserted_count, diag
 
 
-def save_articles(articles: List[Dict]) -> None:
-    """
-    Insert article dicts. List fields are stored as JSON strings in TEXT columns.
-    """
-    if not articles:
-        return
-
-    prepared = []
-    for i, a in enumerate(articles):
-        if i == 0:
-            print(f"[db] saved article keys: {sorted(a.keys())}")
-        prepared.append(_article_row_for_insert(a))
-
-    engine = get_engine()
-    with engine.begin() as conn:
-        print(f"[db] save_articles input_count={len(prepared)}")
-        before = conn.execute(text("SELECT COUNT(*) FROM news")).scalar_one()
-        # SQLAlchemy 2: list of dicts → bulk insert.
-        conn.execute(insert(news_table), prepared)
-        after = conn.execute(text("SELECT COUNT(*) FROM news")).scalar_one()
-        print(f"[db] rows_inserted={after - before}")
-
-
-def get_articles() -> List[Dict]:
-    """
-    Return all stored articles (admin / legacy). Ordered like the public feed.
-    """
-    cols = ", ".join(READ_COLUMNS)
-    engine = get_engine()
-    with engine.connect() as conn:
-        rows = conn.execute(
-            text(
-                f"""
-                SELECT {cols} FROM news
-                ORDER BY COALESCE(rank_score, 0) DESC, id DESC
-                """
-            )
-        ).mappings().all()
-
-    result = [_article_from_row(r) for r in rows]
-    if result:
-        print(f"[db] returned article keys: {sorted(result[0].keys())}")
-    print(f"[db] get_articles returned={len(result)}")
-    return result
-
-
 def save_news_items(items: List[Dict]) -> None:
     """Atomically replace the feed; preserve existing rows if insertion fails."""
     prepared = [_article_row_for_insert(a) for a in items]
@@ -1072,6 +1015,3 @@ def save_news_items(items: List[Dict]) -> None:
             conn.execute(insert(news_table), prepared)
 
 
-def get_all_news() -> List[Dict]:
-    """Compatibility wrapper for get_articles()."""
-    return get_articles()

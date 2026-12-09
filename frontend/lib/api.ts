@@ -1,7 +1,8 @@
 import type { Article } from "./types";
 
-const DEFAULT_BASE =
-  process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
+export const API_BASE = (
+  process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000"
+).replace(/\/$/, "");
 
 /** Must match backend PAGE_SIZE (default and max rows per page). */
 export const DEFAULT_PAGE_SIZE = 15;
@@ -40,9 +41,7 @@ function parseNewsPayload(data: unknown): { articles: Article[]; topStories?: Ar
  * GET /news?page=&page_size=
  *
  * Normal navigation: omit `refresh` (default false). The backend returns one page of
- * stories and runs LLM summarization only for that page’s rows.
- *
- * `refresh: true` re-fetches RSS and re-ingests — use only for explicit “refresh feeds”.
+ * stories; stale feeds refresh in the background (see `refreshPending`).
  *
  * Response: legacy JSON array or `{ articles, top_stories? }`. Total rows: `X-Total-Count`.
  */
@@ -55,8 +54,6 @@ export async function fetchNewsPage(options: {
    * Omit to default to the first story on this page: (page-1)*page_size.
    */
   cursor?: number;
-  /** When true, adds refresh=true (RSS ingest). Omit for normal pagination. */
-  refresh?: boolean;
   /** general = Canada-wide; local = city-first + regional filtering */
   mode?: "general" | "local";
   city?: string | null;
@@ -72,7 +69,6 @@ export async function fetchNewsPage(options: {
 }): Promise<FetchNewsPageResult> {
   const page = options.page ?? 1;
   const pageSize = options.pageSize ?? DEFAULT_PAGE_SIZE;
-  const refresh = options.refresh ?? false;
   const cursor = options.cursor;
   const city = options.city;
   const province = options.province;
@@ -81,7 +77,7 @@ export async function fetchNewsPage(options: {
   const mode = options.mode ?? "general";
   const search = (options.search ?? "").trim();
 
-  const base = DEFAULT_BASE.replace(/\/$/, "");
+  const base = API_BASE;
   const params = new URLSearchParams();
   params.set("v", "3"); // Bypass responses cached before freshness checks shipped.
   params.set("page", String(page));
@@ -97,9 +93,6 @@ export async function fetchNewsPage(options: {
     if (provinceCode) params.set("province_code", provinceCode);
     if (locationSlug) params.set("slug", locationSlug);
   }
-  if (refresh) params.set("refresh", "true");
-  // Ensure browsers/CDNs never reuse a cached ingest response for explicit refresh.
-  if (refresh) params.set("_t", String(Date.now()));
 
   const url = `${base}/news?${params.toString()}`;
   const res = await fetch(url, {
@@ -107,9 +100,6 @@ export async function fetchNewsPage(options: {
     signal: options.signal
       ? AbortSignal.any([options.signal, AbortSignal.timeout(15_000)])
       : AbortSignal.timeout(15_000),
-    headers: refresh
-      ? { "Cache-Control": "no-cache", Pragma: "no-cache" }
-      : undefined,
   });
 
   if (!res.ok) {
@@ -167,7 +157,7 @@ export type DailyBriefResponse = {
 export async function fetchDailyBrief(
   apiBase?: string,
 ): Promise<DailyBriefResponse> {
-  const base = (apiBase ?? DEFAULT_BASE).replace(/\/$/, "");
+  const base = (apiBase ?? API_BASE).replace(/\/$/, "");
   // Bypass older CDN responses from before no-store freshness checks.
   const res = await fetch(`${base}/daily-brief?v=3`, { cache: "no-store", signal: AbortSignal.timeout(15_000) });
   if (!res.ok) {

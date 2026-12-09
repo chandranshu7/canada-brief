@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Article } from "@/lib/types";
 import {
+  API_BASE,
   DEFAULT_PAGE_SIZE,
   fetchNewsPage,
   type FetchNewsPageResult,
@@ -64,9 +65,6 @@ import { FeedEmptyState } from "./FeedEmptyState";
 import { LoadingSkeleton } from "./LoadingSkeleton";
 import { ProfileScreen } from "./ProfileScreen";
 import { SourceChips } from "./SourceChips";
-
-const API_HINT =
-  process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
 const DEBUG = process.env.NODE_ENV === "development";
 
@@ -265,7 +263,6 @@ export function NewsFeed({ initialPage = null }: NewsFeedProps) {
       const result = await fetchNewsPage({
         page: 1,
         pageSize,
-        refresh: false,
         mode: mode === "local" ? "local" : "general",
         city: mode === "local" ? loc.city : null,
         province: mode === "local" ? loc.province : null,
@@ -364,7 +361,6 @@ export function NewsFeed({ initialPage = null }: NewsFeedProps) {
         const result = await fetchNewsPage({
           page,
           pageSize,
-          refresh: false,
           mode: mode === "local" ? "local" : "general",
           city: mode === "local" ? loc.city : null,
           province: mode === "local" ? loc.province : null,
@@ -787,7 +783,7 @@ export function NewsFeed({ initialPage = null }: NewsFeedProps) {
               feedMode === "general" &&
               !debouncedSearch.trim() && (
                 <DailyBriefCard
-                  apiBaseUrl={API_HINT.replace(/\/$/, "")}
+                  apiBaseUrl={API_BASE}
                   reloadNonce={briefRevision}
                   onArticleOpen={handleOpenArticle}
                 />
@@ -850,7 +846,7 @@ export function NewsFeed({ initialPage = null }: NewsFeedProps) {
             savedCount={savedBookmarks.length}
             onClearSaved={handleClearAllSaved}
             onResetFeedPreferences={handleResetFeedPreferences}
-            apiBaseUrl={API_HINT.replace(/\/$/, "")}
+            apiBaseUrl={API_BASE}
             followedTopics={followedTopics}
             onToggleFollowTopic={handleToggleFollowTopic}
           />

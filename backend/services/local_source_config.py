@@ -19,7 +19,6 @@ from services.canada_locations import (
 from services.metro_fallback import metro_hub_for_city
 from services.source_registry import (
     COVERAGE_CITY,
-    COVERAGE_NATIONAL,
     COVERAGE_PROVINCE,
     SourceEntry,
     get_local_feed_entries_for_scoped,

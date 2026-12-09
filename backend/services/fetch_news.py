@@ -10,8 +10,8 @@ import hashlib
 import os
 import re
 import time
-from collections import Counter, defaultdict
-from datetime import datetime
+from collections import Counter
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
@@ -26,7 +26,7 @@ from services.source_registry import (
     registry_stats,
 )
 from services.topic_classification import assign_topic_category
-from services.video_extraction import extract_video_url, get_video_thumbnail_url
+from services.video_extraction import extract_video_url
 
 # Feed RSS fetch: keep tight so one slow host does not block the whole refresh.
 REQUEST_TIMEOUT = 5
@@ -110,7 +110,7 @@ def _extract_published(entry) -> (datetime, str):
     Best-effort extraction of a published datetime and display string.
     Falls back to current time if the feed doesn't provide a usable date.
     """
-    now = datetime.utcnow()
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
 
     if hasattr(entry, "published_parsed") and entry.published_parsed:
         try:
@@ -1151,29 +1151,6 @@ def _parse_feed_response(
     return items
 
 
-def fetch_feed(source_name: str, url: str) -> List[Dict]:
-    """
-    Fetch and parse a single RSS feed and return a list of normalized article dicts.
-    Each article includes:
-      title, summary, source, link, published, category, topic_category, region, image_url
-    """
-    print(f"[fetch_news] Fetching {source_name} ({url})")
-    t_req_start = time.time()
-    try:
-        resp = requests.get(
-            url, timeout=REQUEST_TIMEOUT, headers=HTTP_HEADERS
-        )
-        elapsed = time.time() - t_req_start
-        status_code = resp.status_code
-        print(f"[fetch_news] {source_name}: status={status_code}, time={elapsed:.3f}s")
-        resp.raise_for_status()
-    except Exception as e:
-        print(f"[fetch_news] {source_name}: skipped due to error: {e}")
-        return []
-
-    return _parse_feed_response(source_name, url, resp.content, None)
-
-
 def _fetch_single_registry_feed(
     entry: SourceEntry,
     log_prefix: str,
@@ -1449,7 +1426,7 @@ def _ingest_pipeline_from_entries(
     print(f"[fetch_news] [{log_prefix}] sources_after_dedupe={sources_after_dedupe}")
 
     deduped.sort(
-        key=lambda item: item.get("published_raw", datetime.utcnow()),
+        key=lambda item: item.get("published_raw", datetime.now(timezone.utc).replace(tzinfo=None)),
         reverse=True,
     )
 
@@ -1567,19 +1544,6 @@ def _ingest_pipeline_from_entries(
     return trimmed, diag
 
 
-def fetch_general_feeds() -> List[Dict]:
-    """
-    General mode: national + major regional feeds (include_in_general). Stored in `news`.
-    """
-    ge = get_general_feed_entries_for_ingest()
-    print(
-        f"[fetch_news] general_mode: using {len(ge)} sources "
-        f"(national + regional anchors from registry)"
-    )
-    items, _diag = _ingest_pipeline_from_entries(ge, log_prefix="general")
-    return items
-
-
 def fetch_general_feeds_with_diagnostics() -> Tuple[List[Dict], Dict[str, Any]]:
     """Same as fetch_general_feeds plus a diagnostics dict (merge ingest / POST /ingest/run)."""
     ge = get_general_feed_entries_for_ingest()
@@ -1617,6 +1581,3 @@ def fetch_local_feeds(city: str, province: str) -> List[Dict]:
     return items
 
 
-def fetch_all_feeds() -> List[Dict]:
-    """Backward-compatible alias for General-mode ingest."""
-    return fetch_general_feeds()

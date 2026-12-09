@@ -6,7 +6,7 @@ import {loadAppPreferences} from '@/lib/locationPreference';
 import {saveStory,getSavedStories} from '@/lib/savedStories';
 import {fetchNewsPage} from '@/lib/api';
 
-vi.mock('@/lib/api',()=>({DEFAULT_PAGE_SIZE:15,fetchNewsPage:vi.fn()}));
+vi.mock('@/lib/api',()=>({API_BASE:'http://api.test',DEFAULT_PAGE_SIZE:15,fetchNewsPage:vi.fn()}));
 vi.mock('@/components/FeedTopBar',()=>({FeedTopBar:({search,onSearchChange}:any)=><input aria-label="Search" value={search} onChange={e=>onSearchChange(e.target.value)}/>}));
 vi.mock('@/components/DailyBriefCard',()=>({DailyBriefCard:()=>null}));
 vi.mock('@/components/FeedCard',()=>({FeedCard:({article,onOpen,onToggleBookmark}:any)=><div><button onClick={()=>onOpen(article)}>{article.title}</button><button onClick={()=>onToggleBookmark(article)}>Bookmark {article.title}</button></div>}));
@@ -21,25 +21,25 @@ test('older search cannot overwrite a newer result even if transport ignores can
   return result(options.search==='new'?'New result':'Original',3);
  });
  render(<NewsFeed/>);
- await screen.findByRole('button',{name:'Original',exact:true});
+ await screen.findByRole('button',{name:'Original'});
  fireEvent.change(screen.getByLabelText('Search'),{target:{value:'old'}});
  await waitFor(()=>expect(oldResolve).toBeTypeOf('function'));
  fireEvent.change(screen.getByLabelText('Search'),{target:{value:'new'}});
- await screen.findByRole('button',{name:'New result',exact:true});
+ await screen.findByRole('button',{name:'New result'});
  await act(async()=>oldResolve(result('Old result',2)));
- expect(screen.queryByRole('button',{name:'Old result',exact:true})).not.toBeInTheDocument();
- expect(screen.getByRole('button',{name:'New result',exact:true})).toBeInTheDocument();
+ expect(screen.queryByRole('button',{name:'Old result'})).not.toBeInTheDocument();
+ expect(screen.getByRole('button',{name:'New result'})).toBeInTheDocument();
 });
 
 test('bookmarks remain visible after a feed request fails',async()=>{
  mockFetch.mockResolvedValue(result());render(<NewsFeed/>);
- await screen.findByRole('button',{name:'Original',exact:true});
+ await screen.findByRole('button',{name:'Original'});
  fireEvent.click(screen.getByRole('button',{name:'Bookmark Original'}));
  mockFetch.mockRejectedValue(new Error('API offline'));
  fireEvent.change(screen.getByLabelText('Search'),{target:{value:'offline'}});
  await screen.findByText('API offline');
- fireEvent.click(screen.getAllByRole('button',{name:'Saved',exact:true})[0]);
- expect(screen.getByRole('button',{name:'Original',exact:true})).toBeInTheDocument();
+ fireEvent.click(screen.getAllByRole('button',{name:'Saved'})[0]);
+ expect(screen.getByRole('button',{name:'Original'})).toBeInTheDocument();
  expect(screen.queryByText('API offline')).not.toBeInTheDocument();
 });
 
@@ -68,29 +68,29 @@ test('local preferences do not show the prefetched national feed while loading',
  let resolve:any;mockFetch.mockImplementation(()=>new Promise(r=>{resolve=r;}));
  render(<NewsFeed initialPage={result('National story')}/>);
  await waitFor(()=>expect(resolve).toBeTypeOf('function'));
- expect(screen.queryByRole('button',{name:'National story',exact:true})).not.toBeInTheDocument();
+ expect(screen.queryByRole('button',{name:'National story'})).not.toBeInTheDocument();
  await act(async()=>resolve(result('Local story')));
- expect(screen.getByRole('button',{name:'Local story',exact:true})).toBeInTheDocument();
+ expect(screen.getByRole('button',{name:'Local story'})).toBeInTheDocument();
 });
 
 test('server-prefetched stories stay visible until the fresh visit request completes',async()=>{
  let resolve:any;mockFetch.mockImplementation(()=>new Promise(r=>{resolve=r;}));
  render(<NewsFeed initialPage={result('Cached story')}/>);
  await waitFor(()=>expect(resolve).toBeTypeOf('function'));
- expect(screen.getByRole('button',{name:'Cached story',exact:true})).toBeInTheDocument();
+ expect(screen.getByRole('button',{name:'Cached story'})).toBeInTheDocument();
  await act(async()=>resolve(result('Fresh story',2)));
- expect(screen.getByRole('button',{name:'Fresh story',exact:true})).toBeInTheDocument();
- expect(screen.queryByRole('button',{name:'Cached story',exact:true})).not.toBeInTheDocument();
+ expect(screen.getByRole('button',{name:'Fresh story'})).toBeInTheDocument();
+ expect(screen.queryByRole('button',{name:'Cached story'})).not.toBeInTheDocument();
 });
 
 test('returning to the tab fetches updates and coalesces duplicate focus events',async()=>{
  mockFetch.mockResolvedValue(result());render(<NewsFeed/>);
- await screen.findByRole('button',{name:'Original',exact:true});
+ await screen.findByRole('button',{name:'Original'});
  const clock=vi.spyOn(Date,'now').mockReturnValue(Date.now()+10_000);
  const before=mockFetch.mock.calls.length;
  mockFetch.mockResolvedValue(result('Updated',2));
  fireEvent.focus(window);
- await screen.findByRole('button',{name:'Updated',exact:true});
+ await screen.findByRole('button',{name:'Updated'});
  expect(mockFetch.mock.calls.length).toBe(before+1);
  fireEvent.focus(window);
  expect(mockFetch.mock.calls.length).toBe(before+1);

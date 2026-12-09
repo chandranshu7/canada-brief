@@ -185,3 +185,63 @@ def test_general_refresh_coalesces_requests(monkeypatch):
     assert main._schedule_general_ingest()
     assert not main._schedule_general_ingest()
     assert len(starts) == 1
+
+
+def test_ingest_endpoint_requires_token(monkeypatch):
+    import main
+    from fastapi.testclient import TestClient
+    ran = []
+    monkeypatch.setattr(main, '_run_background_general_merge', lambda: ran.append(1) or {'ok': True})
+    client = TestClient(main.app)
+    monkeypatch.setattr(main, 'INGEST_TOKEN', '')
+    assert client.post('/ingest/run', headers={'X-Ingest-Token': ''}).status_code == 404
+    monkeypatch.setattr(main, 'INGEST_TOKEN', 'secret')
+    assert client.post('/ingest/run').status_code == 404
+    assert client.post('/ingest/run', headers={'X-Ingest-Token': 'wrong'}).status_code == 404
+    assert client.post('/ingest/run', headers={'X-Ingest-Token': 'secret'}).status_code == 200
+    assert ran == [1]
+
+
+def test_refresh_param_no_longer_wipes_feed(article, monkeypatch):
+    import main
+    from fastapi.testclient import TestClient
+    db.save_news_items([article])
+    monkeypatch.setattr(main, '_schedule_story_buffer_prewarm', lambda *a: None)
+    monkeypatch.setattr(main, '_schedule_general_ingest', lambda: False)
+    assert TestClient(main.app).get('/news?refresh=true').status_code == 200
+    assert db.count_articles() == 1
+
+
+def test_unknown_city_falls_back_to_general(article, monkeypatch):
+    import main
+    from fastapi.testclient import TestClient
+    db.save_news_items([article])
+    local = []
+    monkeypatch.setattr(main, '_schedule_local_ingest', lambda *a: local.append(a))
+    monkeypatch.setattr(main, '_schedule_general_ingest', lambda: False)
+    monkeypatch.setattr(main, '_schedule_story_buffer_prewarm', lambda *a: None)
+    client = TestClient(main.app)
+    r = client.get('/news?mode=local&city=Nowhereville&province=Ontario')
+    assert r.json()['articles'][0]['title'] == article['title'] and 'local_coverage' not in r.json()
+    assert local == []
+    client.get('/news?mode=local&city=Ottawa&province=Ontario')
+    assert local == [('Ottawa', 'Ontario')]
+
+
+def test_prune_old_articles(article):
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc)
+    db.save_news_items([
+        {**article, 'link': 'https://example.com/old', 'last_updated_at': (now - timedelta(days=10)).isoformat()},
+        {**article, 'title': 'New', 'link': 'https://example.com/new', 'last_updated_at': now.isoformat()},
+    ])
+    assert db.prune_old_articles(7) == 1
+    assert db.get_articles_page(0, 5)[0]['title'] == 'New'
+
+
+def test_init_db_never_drops_on_schema_mismatch(article, monkeypatch):
+    db.save_news_items([article])
+    monkeypatch.setattr(db, '_schema_ok', lambda engine: False)
+    with pytest.raises(RuntimeError):
+        db.init_db()
+    assert db.count_articles() == 1

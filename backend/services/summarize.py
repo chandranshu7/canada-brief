@@ -403,7 +403,6 @@ def validate_summary(
     if not s:
         return _fallback_from_excerpt_or_title(title, article_excerpt)
 
-    wc = len(s.split())
     parts = _split_sentences(s)
 
     # One good sentence left after stripping filler — add detail from excerpt, not title-only.
@@ -412,7 +411,6 @@ def validate_summary(
         if sec:
             s = clean_summary(f"{parts[0]} {sec}")
             parts = _split_sentences(s)
-            wc = len(s.split())
 
     # Full excerpt rebuild only when we still have fewer than two sentences (not when we already merged).
     if len(parts) < 2 and article_excerpt and len((article_excerpt or "").strip()) >= 40:
@@ -420,7 +418,6 @@ def validate_summary(
         if fb:
             s = clean_summary(fb)
             parts = _split_sentences(s)
-            wc = len(s.split())
 
     if not s.strip() or len(parts) < 2:
         s = _fallback_from_excerpt_or_title(title, article_excerpt)

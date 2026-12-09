@@ -37,13 +37,14 @@
 ## Repository layout
 
 ```
-news_app/
+canada-brief/
 ├── backend/           # FastAPI, database, RSS ingest, clustering, summaries
 │   ├── main.py
 │   ├── database.py
 │   ├── requirements.txt
 │   └── services/
 ├── frontend/          # Next.js app
+├── data/              # canadian_cities.json (shared allowlist for Local mode)
 ├── README.md
 └── .gitignore
 ```
@@ -109,4 +110,11 @@ Each page visit requests the current feed without browser/CDN response caching. 
 
 National feed requests trigger a background source check when the last successful check is older than `GENERAL_INGEST_MAX_AGE_SEC` (default 60 seconds). Local scopes use `LOCAL_INGEST_MAX_AGE_SEC` (default 60 seconds). Concurrent national requests share an in-process job, with a 30-second retry cooldown. The existing periodic ingestion loop remains a fallback. Failed national source checks do not count as fresh, and empty local fetches cannot erase existing news.
 
-Freshness depends on publisher RSS availability and fetch duration; this is not an instantaneous breaking-news guarantee. Job coordination is per backend process; multiple worker deployments may perform duplicate upstream checks. Deploy both frontend and backend to enable this behavior.
+Freshness depends on publisher RSS availability and fetch duration; this is not an instantaneous breaking-news guarantee. On PostgreSQL, ingests take an advisory lock, so multiple workers or instances never ingest the same feed at once (they may still schedule redundant checks). Deploy both frontend and backend to enable this behavior.
+
+## Operations
+
+- **Retention:** after each national ingest, `news` rows older than `RETENTION_DAYS` (default 7) are deleted.
+- **Local mode** only accepts city/province pairs listed in `data/canadian_cities.json`; anything else is served the national feed.
+- **`POST /ingest/run`** runs a national ingest on demand. It requires an `X-Ingest-Token` header matching `INGEST_TOKEN` and returns 404 when `INGEST_TOKEN` is unset.
+- **Schema:** startup adds missing columns but never drops tables; if the schema still doesn't match, the backend refuses to start so it can be fixed by hand.

@@ -223,7 +223,6 @@ def _build_daily_brief_payload_uncached() -> Dict[str, Any]:
 
 
 def _cache_stale() -> bool:
-    global _cache_payload, _cache_generated_at_monotonic, _cached_max_news_id
     if _cache_payload is None:
         return True
     now = time.monotonic()
