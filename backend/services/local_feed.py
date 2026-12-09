@@ -281,7 +281,6 @@ def sort_articles_local_mode(
     dropped_unrelated = [a for a in ranked if classify_local_tier_for_article(a, c, p, mh) == 4]
 
     final = kept
-    suppressed_unrelated = len(dropped_unrelated)
 
     log_local_feed_pipeline(
         final,
@@ -294,53 +293,6 @@ def sort_articles_local_mode(
         input_count=before,
     )
     return final
-
-
-def log_local_pagination_debug(
-    sorted_full: List[Dict],
-    page: int,
-    offset: int,
-    page_size: int,
-    page_rows: List[Dict],
-    city: str,
-    province: str,
-) -> None:
-    """
-    Once per /news response: full ranked id order, expected slice vs returned rows.
-    Detects duplicate ids in the ranked list or injected/mismatched page rows.
-    """
-    ranked_ids = [a.get("id") for a in sorted_full]
-    u = len(set(ranked_ids))
-    if len(ranked_ids) != u:
-        print(
-            f"[local_feed] WARN duplicate ids in ranked local list "
-            f"total={len(ranked_ids)} unique={u} ids={ranked_ids}"
-        )
-    print(
-        "[local_feed] ranked_ids_before_pagination "
-        f"city={city!r} province={province!r} count={len(ranked_ids)} ids={ranked_ids}"
-    )
-    expected = ranked_ids[offset : offset + page_size]
-    actual = [r.get("id") for r in page_rows]
-    print(
-        "[local_feed] paginated_ids_this_page "
-        f"page={page} offset={offset} page_size={page_size} ids={actual}"
-    )
-    if expected != actual:
-        print(
-            "[local_feed] WARN paginated slice mismatch "
-            f"expected_ids={expected} actual_ids={actual}"
-        )
-    if len(actual) != len(set(actual)):
-        print(f"[local_feed] WARN duplicate ids in page_rows ids={actual}")
-
-
-def log_curated_sources(city: str) -> None:
-    needles = curated_needles_for_city(city)
-    print(
-        f"[local_feed] curated_source_needles city={city!r} "
-        f"needles={list(needles)}"
-    )
 
 
 def log_local_feed_pipeline(
@@ -435,22 +387,3 @@ def log_local_feed_pipeline(
         )
 
 
-def log_local_feed_summary(
-    sorted_articles: List[Dict],
-    city: str,
-    province: str,
-) -> None:
-    """Legacy hook — detailed logging is in log_local_feed_pipeline."""
-    c = (city or "").strip()
-    p = (province or "").strip()
-    needles = curated_needles_for_city(c)
-    source_hits = sum(
-        1
-        for a in sorted_articles
-        if needles
-        and any(n.lower() in (a.get("source") or "").lower() for n in needles)
-    )
-    print(
-        f"[local_feed] summary city={c!r} province={p!r} "
-        f"total={len(sorted_articles)} curated_source_rows={source_hits}"
-    )

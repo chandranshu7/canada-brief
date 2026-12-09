@@ -128,7 +128,7 @@ def compute_rank_breakdown(row: Dict[str, Any]) -> Tuple[float, Dict[str, float]
     age_h: Optional[float] = None
     if dt is not None:
         dt = _utc_naive(dt)
-        now = datetime.utcnow()
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
         age_h = max(0.0, (now - dt).total_seconds() / 3600.0)
         recency = _RECENCY_MAX * math.exp(-age_h / _RECENCY_HALF_LIFE_H)
         if age_h <= _RECENCY_BOOST_WINDOW_H:

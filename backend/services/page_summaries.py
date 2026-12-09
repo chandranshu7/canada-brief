@@ -1,8 +1,9 @@
 """
-page_summaries.py — Deterministic summaries for rows passed in (e.g. one feed page).
+page_summaries.py — Fill summaries for rows passed in (e.g. one feed page).
 
 - Skips articles with summary_status == 'ready' (unless forced elsewhere).
-- Fills 'pending' rows using RSS excerpt + title rules (no AI).
+- Fills 'pending' rows via summarize_title_with_source: OpenAI when OPENAI_API_KEY is set,
+  else RSS excerpt + title rules. Rows are only 'pending' when a key is set.
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ def fill_pending_summaries(
     persist_summary: Optional[Callable[[int, str, str], None]] = None,
 ) -> Tuple[int, int]:
     """
-    For each row with summary_status == 'pending', compute deterministic summary and persist.
+    For each row with summary_status == 'pending', summarize (OpenAI if configured) and persist.
 
     Returns (count_set_to_ready, count_failed) — failed is always 0 unless DB error.
     """

@@ -3,8 +3,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Article } from "@/lib/types";
 import {
+  API_BASE,
   DEFAULT_PAGE_SIZE,
   fetchNewsPage,
+  type DailyBriefResponse,
   type FetchNewsPageResult,
 } from "@/lib/api";
 import { dedupeFeedArticlesStable } from "@/lib/feedDedupe";
@@ -65,9 +67,6 @@ import { LoadingSkeleton } from "./LoadingSkeleton";
 import { ProfileScreen } from "./ProfileScreen";
 import { SourceChips } from "./SourceChips";
 
-const API_HINT =
-  process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
-
 const DEBUG = process.env.NODE_ENV === "development";
 
 function debugFeedState(label: string, payload: Record<string, unknown>) {
@@ -77,9 +76,10 @@ function debugFeedState(label: string, payload: Record<string, unknown>) {
 
 type NewsFeedProps = {
   initialPage?: FetchNewsPageResult | null;
+  initialBrief?: DailyBriefResponse | null;
 };
 
-export function NewsFeed({ initialPage = null }: NewsFeedProps) {
+export function NewsFeed({ initialPage = null, initialBrief = null }: NewsFeedProps) {
   const [pool, setPool] = useState<Article[]>(() =>
     dedupeFeedArticlesStable(initialPage?.articles ?? []).items,
   );
@@ -265,7 +265,6 @@ export function NewsFeed({ initialPage = null }: NewsFeedProps) {
       const result = await fetchNewsPage({
         page: 1,
         pageSize,
-        refresh: false,
         mode: mode === "local" ? "local" : "general",
         city: mode === "local" ? loc.city : null,
         province: mode === "local" ? loc.province : null,
@@ -364,7 +363,6 @@ export function NewsFeed({ initialPage = null }: NewsFeedProps) {
         const result = await fetchNewsPage({
           page,
           pageSize,
-          refresh: false,
           mode: mode === "local" ? "local" : "general",
           city: mode === "local" ? loc.city : null,
           province: mode === "local" ? loc.province : null,
@@ -787,9 +785,10 @@ export function NewsFeed({ initialPage = null }: NewsFeedProps) {
               feedMode === "general" &&
               !debouncedSearch.trim() && (
                 <DailyBriefCard
-                  apiBaseUrl={API_HINT.replace(/\/$/, "")}
+                  apiBaseUrl={API_BASE}
                   reloadNonce={briefRevision}
                   onArticleOpen={handleOpenArticle}
+                  initialData={initialBrief}
                 />
               )}
 
@@ -850,7 +849,7 @@ export function NewsFeed({ initialPage = null }: NewsFeedProps) {
             savedCount={savedBookmarks.length}
             onClearSaved={handleClearAllSaved}
             onResetFeedPreferences={handleResetFeedPreferences}
-            apiBaseUrl={API_HINT.replace(/\/$/, "")}
+            apiBaseUrl={API_BASE}
             followedTopics={followedTopics}
             onToggleFollowTopic={handleToggleFollowTopic}
           />
@@ -908,11 +907,19 @@ export function NewsFeed({ initialPage = null }: NewsFeedProps) {
         )}
 
         {feedReady && !error && emptyPool && showFeedList && (
-          <FeedEmptyState
-            title="No stories yet"
-            description="Check back soon — new headlines will appear when the feed updates."
-            variant="muted"
-          />
+          debouncedSearch.trim() ? (
+            <FeedEmptyState
+              title="No matches"
+              description={`Nothing found for “${debouncedSearch.trim()}”. Try a different word or a broader topic.`}
+              variant="muted"
+            />
+          ) : (
+            <FeedEmptyState
+              title="No stories yet"
+              description="Check back soon — new headlines will appear when the feed updates."
+              variant="muted"
+            />
+          )
         )}
 
         {noMatches && showFeedList && (

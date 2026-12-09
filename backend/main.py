@@ -4,13 +4,14 @@ Exposes GET /news (summarized feed) and GET /daily-brief (top 5 daily snapshot).
 """
 
 import asyncio
-import hashlib
+import hmac
 import os
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import urlparse
 from typing import Any, Dict, List, Optional
 
 from dotenv import load_dotenv
@@ -19,7 +20,7 @@ from dotenv import load_dotenv
 load_dotenv(Path(__file__).resolve().parent / ".env")
 
 from env import get_openai_api_key
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -33,43 +34,34 @@ from database import (
     count_pending_articles,
     get_articles_page,
     get_articles_for_rerank,
-    get_articles_top,
     get_local_ranked_page,
     init_db,
     local_scope_max_last_updated,
     load_local_feed_sorted,
     local_ranked_feed_ready,
+    cross_process_lock,
     merge_news_articles,
+    prune_old_articles,
     save_local_news_items,
-    save_news_items,
     search_news_local_page,
     search_news_page,
     update_local_article_summary_fields,
     update_article_rank_scores,
 )
-from services.canada_locations import location_meta_for_log
+from services.canada_locations import lookup_location
 from services.local_source_config import build_local_feed_plan, local_coverage_from_plan
 from services.local_feed import (
     classify_local_tier_for_article,
     effective_local_score,
     exclude_in_local_feed,
-    log_curated_sources,
-    log_local_feed_summary,
-    log_local_pagination_debug,
-)
-from services.location_ranking import (
-    log_location_rank_mix,
-    log_top_ranked_with_location,
 )
 from services.fetch_news import (
-    fetch_general_feeds,
     fetch_general_feeds_with_diagnostics,
     fetch_local_feeds,
 )
 from services.deterministic_summary import assign_deterministic_summary_to_row, clamp_summary_display
 from services.page_summaries import fill_pending_summaries
 from services.page_summary_coordinator import (
-    REQUEST_POLL_WAIT_SECONDS,
     get_page_rows_for_summarize,
     release_page_summarize,
     release_story_buffer_prewarm,
@@ -80,7 +72,7 @@ from services.page_summary_coordinator import (
 from services.ranking import compute_rank_score, log_rank_debug_top
 from services.story_clustering import cluster_articles
 from services.topic_classification import log_topic_classification_batch
-from services.daily_brief import get_daily_brief_payload
+from services.daily_brief import dedupe_story_images, get_daily_brief_payload
 from services.feed_dedupe import dedupe_articles_stable
 from services.summarize import display_summary_for_response
 
@@ -90,20 +82,12 @@ from services.summarize import display_summary_for_response
 PAGE_SIZE = 15
 TOP_STORIES_LIMIT = 3
 LOCAL_INGEST_MAX_AGE_SEC = int(os.environ.get("LOCAL_INGEST_MAX_AGE_SEC", "60"))
-NEWS_CACHE_MAX_AGE_SEC = int(os.environ.get("NEWS_CACHE_MAX_AGE_SEC", "30"))
-DAILY_BRIEF_CACHE_MAX_AGE_SEC = int(
-    os.environ.get("DAILY_BRIEF_CACHE_MAX_AGE_SEC", "300")
-)
-
-
-def _public_cache_control(max_age: int, shared_max_age: Optional[int] = None) -> str:
-    """Short shared-cache policy with a bounded stale response fallback."""
-    ttl = max(0, int(max_age))
-    shared_ttl = ttl if shared_max_age is None else max(0, int(shared_max_age))
-    return (
-        f"public, max-age={ttl}, s-maxage={shared_ttl}, "
-        f"stale-while-revalidate={shared_ttl * 4}"
-    )
+# Articles older than this (by last_updated_at, ~insert time) are deleted after each ingest.
+RETENTION_DAYS = max(1, int(os.environ.get("RETENTION_DAYS", "7")))
+# Required for POST /ingest/run; the endpoint is disabled when unset.
+INGEST_TOKEN = (os.environ.get("INGEST_TOKEN") or "").strip()
+# Bounded pool for per-request background work (summaries, story prewarm).
+_request_bg_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="news-bg")
 
 
 def _search_query_term(q: Optional[str], search: Optional[str]) -> str:
@@ -164,58 +148,6 @@ _ARTICLE_PUBLIC_KEYS = (
     "cluster_id",
 )
 
-_RESPONSE_PLACEHOLDER_IMAGE_URLS = (
-    "https://images.unsplash.com/photo-1504711434969-e33886168f5c?auto=format&fit=crop&w=1200&q=60",
-    "https://images.unsplash.com/photo-1585829365295-ab7cd400c167?auto=format&fit=crop&w=1200&q=60",
-    "https://images.unsplash.com/photo-1495020689067-958852a7765e?auto=format&fit=crop&w=1200&q=60",
-    "https://images.unsplash.com/photo-1451187580459-43490279c0fa?auto=format&fit=crop&w=1200&q=60",
-)
-
-
-def _placeholder_image_for_row(row: dict) -> str:
-    title = (row.get("title") or "").lower()
-    link = (row.get("link") or "").lower()
-    src = (row.get("source") or "").lower()
-    digest = hashlib.md5(f"{title}|{link}|{src}".encode("utf-8")).hexdigest()
-    idx = int(digest[:8], 16) % len(_RESPONSE_PLACEHOLDER_IMAGE_URLS)
-    return _RESPONSE_PLACEHOLDER_IMAGE_URLS[idx]
-
-
-def _ensure_unique_images(rows: list[dict], label: str) -> None:
-    """Mutates rows in-place so repeated image URLs on the same response are replaced."""
-    seen: set[str] = set()
-    replaced = 0
-
-    def _image_key(url: str) -> str:
-        raw = (url or "").strip().lower()
-        if not raw:
-            return ""
-        try:
-            p = urlparse(raw)
-            host = (p.netloc or "").lower()
-            path = (p.path or "").lower().rstrip("/")
-            if host and path:
-                return f"{host}{path}"
-        except Exception:
-            pass
-        return raw
-
-    for row in rows:
-        raw = (row.get("image_url") or "").strip()
-        if not raw:
-            row["image_url"] = _placeholder_image_for_row(row)
-            replaced += 1
-            continue
-        key = _image_key(raw)
-        if key in seen:
-            row["image_url"] = _placeholder_image_for_row(row)
-            replaced += 1
-            continue
-        seen.add(key)
-    if replaced > 0:
-        print(f"[/news] image_dedupe label={label} replaced={replaced}")
-
-
 def _public_article(row: dict) -> dict:
     """Public JSON shape; summary always length-normalized (legacy DB rows included)."""
     d = {k: row.get(k) for k in _ARTICLE_PUBLIC_KEYS}
@@ -239,7 +171,16 @@ def _log_startup_config() -> None:
     print(f"[startup] OPENAI_API_KEY: {'present' if openai_ok else 'absent'}")
 
 
-app = FastAPI(title="Canada Brief API", version="1.0.0")
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    _log_startup_config()
+    init_db()
+    ingest_task = asyncio.create_task(_background_ingest_loop())
+    yield
+    ingest_task.cancel()
+
+
+app = FastAPI(title="Canada Brief API", version="1.0.0", lifespan=_lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -291,11 +232,14 @@ def _rerank_general_articles() -> Dict[str, Any]:
 
 def _run_background_general_merge() -> Dict[str, Any]:
     """
-    Reuses fetch_general_feeds → cluster → rank → deterministic summary, then merge_news_articles
+    Reuses fetch_general_feeds_with_diagnostics → cluster → rank → deterministic summary, then merge_news_articles
     (insert only new normalized links). Does not clear `news` — safe for periodic runs.
     """
     global _last_ingest_completed_at
-    with _background_ingest_lock:
+    with _background_ingest_lock, cross_process_lock("general_ingest") as acquired:
+        if not acquired:
+            print("[ingest] background_merge skipped: another process holds the lock")
+            return {"ok": False, "error": "ingest already running elsewhere", "inserted": 0}
         t_merge = time.time()
         try:
             rerank_diag = _rerank_general_articles()
@@ -324,6 +268,9 @@ def _run_background_general_merge() -> Dict[str, Any]:
                 clustered, log_prefix="general", stage="post_cluster"
             )
             inserted, merge_diag = merge_news_articles(clustered)
+            pruned = prune_old_articles(RETENTION_DAYS)
+            if pruned:
+                print(f"[ingest] pruned {pruned} rows older than {RETENTION_DAYS}d")
         except Exception as e:
             print(f"[ingest] background_merge failed (non-fatal): {e}")
             return {
@@ -421,13 +368,7 @@ async def _background_ingest_loop() -> None:
         try:
             print("[ingest] fetching feeds")
             t0 = time.time()
-            if hasattr(asyncio, "to_thread"):
-                result = await asyncio.to_thread(_run_background_general_merge)
-            else:
-                loop = asyncio.get_running_loop()
-                result = await loop.run_in_executor(
-                    None, _run_background_general_merge
-                )
+            result = await asyncio.to_thread(_run_background_general_merge)
             elapsed = time.time() - t0
             inserted = result.get("inserted", 0)
             print(f"[ingest] new articles inserted: {inserted}")
@@ -435,13 +376,6 @@ async def _background_ingest_loop() -> None:
         except Exception as e:
             print(f"[ingest] error: {e}")
         await asyncio.sleep(INGEST_INTERVAL_SEC)
-
-
-@app.on_event("startup")
-async def startup():
-    _log_startup_config()
-    init_db()
-    asyncio.create_task(_background_ingest_loop())
 
 
 def _strip_rss_excerpt(row: dict) -> None:
@@ -483,20 +417,13 @@ def _count_pending(rows: list) -> int:
 
 
 def _row_pending_llm(row: dict) -> bool:
-    """True if this row still needs a deterministic summary fill (legacy 'pending')."""
+    """True if this row still needs a summary (pending only when OPENAI_API_KEY is set)."""
     return (row.get("summary_status") or "pending").strip().lower() == "pending"
 
 
 def _row_buffer_satisfied(row: dict) -> bool:
     """True if summary is ready or failed (stored fallback) — counts toward buffer readiness."""
     return not _row_pending_llm(row)
-
-
-def _max_page_number(total_rows: int, page_size: int) -> int:
-    """Last valid 1-based page index (0 if no rows). Uses ceiling division."""
-    if total_rows <= 0 or page_size <= 0:
-        return 0
-    return (total_rows + page_size - 1) // page_size
 
 
 def _ingest_initial_story_buffer() -> tuple[int, int, int]:
@@ -547,7 +474,7 @@ def _background_prewarm_worker() -> None:
 
 
 def _schedule_prewarm_after_ingest() -> None:
-    """Fire-and-forget thread: fills any pending deterministic summaries after DB save."""
+    """Fire-and-forget thread: fills pending summaries (OpenAI if configured) after DB save."""
     t = threading.Thread(target=_background_prewarm_worker, daemon=True)
     t.start()
     print("[story_prewarm] ingest background task scheduled (non-blocking)")
@@ -591,9 +518,6 @@ def _story_buffer_prewarm_worker(
     Ensure the next STORY_BUFFER_AHEAD stories after `cursor` have summaries (ready or failed).
     Only fills pending rows; skips cached ready/failed. Single-flight via coordinator.
     """
-    if not try_acquire_story_buffer_prewarm():
-        print("[story_prewarm] skip reason=in_flight")
-        return
     try:
         local_full: Optional[List[dict]] = None
         if mode == "local" and city and province:
@@ -670,12 +594,11 @@ def _schedule_story_buffer_prewarm(
     mode: str = "general",
 ) -> None:
     """Fire-and-forget: fill next STORY_BUFFER_AHEAD stories after cursor (global feed index)."""
-    t = threading.Thread(
-        target=_story_buffer_prewarm_worker,
-        args=(cursor, total_rows, city, province, mode),
-        daemon=True,
+    if not try_acquire_story_buffer_prewarm():
+        return
+    _request_bg_pool.submit(
+        _story_buffer_prewarm_worker, cursor, total_rows, city, province, mode
     )
-    t.start()
 
 
 def _run_page_summaries_background(
@@ -687,7 +610,7 @@ def _run_page_summaries_background(
     province: Optional[str] = None,
     search_q: Optional[str] = None,
 ) -> None:
-    """Deterministic summary fill for one page; always releases the page lock."""
+    """Summary fill (OpenAI if configured) for one page; always releases the page lock."""
     try:
         rows = get_page_rows_for_summarize(
             offset, page_size, mode, city, province, search_q
@@ -711,46 +634,18 @@ def _run_page_summaries_background(
         release_page_summarize(page, page_size=page_size, mode=mode, city=city, province=province, search_q=search_q)
 
 
-def _run_ingest_general() -> tuple[int, int, int, float]:
-    """
-    General refresh: national RSS only → cluster → rank → `news` table.
-    """
-    t0 = time.time()
-    raw_items = fetch_general_feeds()
-    n_ingress = len(raw_items)
-    clustered = cluster_articles(raw_items)
-    n_cluster = len(clustered)
-    now = datetime.now(timezone.utc).isoformat()
-    prefer_ai = bool(get_openai_api_key())
-    for row in clustered:
-        ex = row.get("rss_excerpt") or ""
-        row["rss_excerpt"] = str(ex)[:12000]
-        assign_deterministic_summary_to_row(row)
-        if prefer_ai:
-            row["summary_status"] = "pending"
-        row["rank_score"] = compute_rank_score(row)
-        row["last_updated_at"] = now
-    log_rank_debug_top(clustered, limit=10)
-    log_topic_classification_batch(clustered, log_prefix="general", stage="post_cluster")
-    save_news_items(clustered)
-
-    ingest_elapsed = time.time() - t0
-    print(
-        f"[ingest] general_ingest_complete (fetch+cluster+rank+save) time_s={ingest_elapsed:.3f} "
-        f"(deterministic summaries; background prewarm optional)"
-    )
-    _schedule_prewarm_after_ingest()
-    print(
-        f"[/news] general ingest done: ingress_to_cluster={n_ingress} "
-        f"clusters_saved={n_cluster} ingest_path_s={time.time() - t0:.3f}"
-    )
-    return n_ingress, n_cluster, n_cluster, ingest_elapsed
-
-
 def _run_ingest_local(city: str, province: str) -> tuple[int, int, int, float]:
     """
     Local refresh: city/province/national feeds for one location only → `news_local`.
     """
+    with cross_process_lock(f"local_ingest:{city.strip().lower()}|{province.strip().lower()}") as acquired:
+        if not acquired:
+            print(f"[ingest] local skipped city={city!r}: another process holds the lock")
+            return 0, 0, 0, 0.0
+        return _run_ingest_local_locked(city, province)
+
+
+def _run_ingest_local_locked(city: str, province: str) -> tuple[int, int, int, float]:
     t0 = time.time()
     raw_items = fetch_local_feeds(city, province)
     if not raw_items:
@@ -854,7 +749,6 @@ def _schedule_general_ingest() -> bool:
 
 @app.get("/news")
 def get_news(
-    refresh: bool = False,
     page: int = 1,
     page_size: int = PAGE_SIZE,
     cursor: Optional[int] = None,
@@ -866,14 +760,6 @@ def get_news(
     province: Optional[str] = Query(
         None, description="Province/territory for Local mode",
     ),
-    province_code: Optional[str] = Query(
-        None, description="Province code (e.g. ON) from client dataset",
-    ),
-    location_slug: Optional[str] = Query(
-        None,
-        alias="slug",
-        description="Stable slug from Canada locations dataset (optional)",
-    ),
     q: Optional[str] = Query(
         None,
         description="Search title, summary, region, source, category, excerpt (general or local DB)",
@@ -884,353 +770,135 @@ def get_news(
     ),
 ):
     """
-    Paginated feed: JSON object with "articles" and optional "top_stories".
+    Paginated feed: JSON object with "articles" and "top_stories" (always empty; kept
+    for response-shape compatibility).
 
-    General mode: `articles` is the deduped page slice only; `top_stories` is always empty
-    (no separate top strip — avoids duplicate ids with page 1).
+    Local mode needs a city/province pair from data/canadian_cities.json; anything else
+    falls back to the Canada-wide feed. Stale feeds are refreshed in the background and
+    flagged with X-Refresh-Pending; the request itself never fetches RSS.
 
-    Local mode (city+province): `top_stories` is always empty — same paginated-only pattern.
-
-    After ingest/cold-start, page 1 may skip synchronous background fill.
-
-    Request path does not call external AI. Background threads only run deterministic
-    summary fill for any legacy pending rows.
+    Pending summaries on the page are filled in a background worker (OpenAI when
+    OPENAI_API_KEY is set, else deterministic) and polled briefly before responding.
 
     `cursor` is the 0-based global index of the current story in feed order (rank_score DESC).
     Defaults to the first story on this page: (page-1)*page_size. Used for story-buffer prewarm
-    (next two stories ahead), not full-page prewarm.
+    (next two stories ahead).
     """
     t_start = time.time()
     page = max(1, int(page))
     page_size = min(PAGE_SIZE, max(1, int(page_size)))
 
-    n_ingress = n_cluster = n_saved = 0
-    ingest_elapsed_s = 0.0
-    refresh_pending = False
-
     city_clean = (city or "").strip() or None
     province_clean = (province or "").strip() or None
-    province_code_q = (province_code or "").strip() or None
-    location_slug_q = (location_slug or "").strip() or None
     mode_clean = (mode or "general").strip().lower()
-    if mode_clean not in ("general", "local"):
+    if mode_clean != "local":
         mode_clean = "general"
 
-    need_local = mode_clean == "local" and bool(city_clean and province_clean)
-    local_feed_plan = None
-    if need_local:
-        ds_meta = location_meta_for_log(city_clean or "", province_clean or "")
+    # Only known locations get a local scope: arbitrary strings would each start an
+    # ingest and leave rows in news_local forever.
+    need_local = (
+        mode_clean == "local"
+        and bool(city_clean and province_clean)
+        and lookup_location(city_clean or "", province_clean or "") is not None
+    )
+    if mode_clean == "local" and not need_local:
         print(
-            "[/news] local_selected_location "
-            f"city={city_clean!r} province={province_clean!r} "
-            f"client_province_code={province_code_q!r} client_slug={location_slug_q!r} "
-            f"dataset_match={ds_meta}"
+            f"[/news] local location not in dataset city={city_clean!r} "
+            f"province={province_clean!r} — using general feed"
         )
-        local_feed_plan = build_local_feed_plan(city_clean or "", province_clean or "")
+        mode_clean = "general"
+    local_feed_plan = (
+        build_local_feed_plan(city_clean or "", province_clean or "") if need_local else None
+    )
 
-    if refresh:
-        if need_local:
-            refresh_mode = "ingest_local"
-            print("[/news] refresh mode ON — local ingest (scoped feeds only)")
-            try:
-                n_ingress, n_cluster, n_saved, ingest_elapsed_s = _run_ingest_local(
-                    city_clean or "",
-                    province_clean or "",
-                )
-            except Exception as e:
-                raise HTTPException(
-                    status_code=502, detail=f"Local ingest failed: {e}"
-                ) from e
-        else:
-            refresh_mode = "ingest_general"
-            print("[/news] refresh mode ON — general ingest (national feeds)")
-            try:
-                n_ingress, n_cluster, n_saved, ingest_elapsed_s = _run_ingest_general()
-            except Exception as e:
-                raise HTTPException(
-                    status_code=502, detail=f"Ingest failed: {e}"
-                ) from e
-    elif need_local and _local_scope_is_stale(city_clean or "", province_clean or ""):
-        refresh_mode = "stale_local_background"
+    refresh_pending = False
+    if need_local and _local_scope_is_stale(city_clean or "", province_clean or ""):
         refresh_pending = True
-        print(
-            "[/news] local scope stale/empty — scheduling background ingest "
-            f"(max_age_s={LOCAL_INGEST_MAX_AGE_SEC})"
-        )
         _schedule_local_ingest(city_clean or "", province_clean or "")
     elif not need_local and (_general_feed_is_stale() or count_articles() == 0):
-        refresh_mode = "stale_general_background"
         refresh_pending = True
-        print("[/news] general feed stale/empty — scheduling background ingest")
         _schedule_general_ingest()
-    else:
-        refresh_mode = "read"
-        print("[/news] serving from database")
 
     offset = (page - 1) * page_size
-    if cursor is None:
-        story_cursor = offset
-    else:
-        story_cursor = max(0, int(cursor))
-
-    t_read = time.time()
-    sorted_full: Optional[List[dict]] = None
-    local_paginated_ids: Optional[List[Optional[int]]] = None
-    general_paginated_ids: Optional[List[Optional[int]]] = None
+    story_cursor = offset if cursor is None else max(0, int(cursor))
     search_q = _search_query_term(q, search)
 
-    if search_q:
-        print(
-            f"[/news] feed_search mode={mode_clean!r} q={search_q!r} "
-            f"page={page} offset={offset} limit={page_size}"
+    if search_q and need_local:
+        total = count_news_local_search(city_clean or "", province_clean or "", search_q)
+        page_rows = search_news_local_page(
+            offset, page_size, city_clean or "", province_clean or "", search_q
         )
-        sorted_full = None
-        if need_local:
-            total = count_news_local_search(
-                city_clean or "", province_clean or "", search_q
-            )
-            page_rows = search_news_local_page(
-                offset,
-                page_size,
-                city_clean or "",
-                province_clean or "",
-                search_q,
-            )
-            top_stories = []
-        elif mode_clean == "local":
-            total = count_news_search(search_q)
-            page_rows = search_news_page(offset, page_size, search_q)
-            top_stories = []
-        else:
-            total = count_news_search(search_q)
-            page_rows = search_news_page(offset, page_size, search_q)
-            top_stories = []
-        print(
-            f"[/news] search_result total_matched={total} rows_returned={len(page_rows)} "
-            f"ids={[r.get('id') for r in page_rows]}"
+    elif search_q:
+        total = count_news_search(search_q)
+        page_rows = search_news_page(offset, page_size, search_q)
+    elif need_local and local_ranked_feed_ready(city_clean, province_clean):
+        total = count_local_ranked_articles(city_clean, province_clean)
+        page_rows = get_local_ranked_page(offset, page_size, city_clean, province_clean)
+    elif need_local:
+        # Compatibility for scopes ingested before local_tier/local_score existed.
+        sorted_full = load_local_feed_sorted(
+            city_clean, province_clean, plan=local_feed_plan
         )
-    elif mode_clean == "local" and city_clean and province_clean:
-        print(
-            f"[/news] feed_mode=local city={city_clean!r} province={province_clean!r}"
-        )
-        if local_ranked_feed_ready(city_clean, province_clean):
-            total = count_local_ranked_articles(city_clean, province_clean)
-            page_rows = get_local_ranked_page(
-                offset, page_size, city_clean, province_clean
-            )
-            print(
-                f"[/news] local_ranked_sql_page total={total} "
-                f"offset={offset} rows={len(page_rows)}"
-            )
-        else:
-            # Compatibility for scopes ingested before local_tier/local_score existed.
-            sorted_full = load_local_feed_sorted(
-                city_clean, province_clean, plan=local_feed_plan
-            )
-            total = len(sorted_full)
-            log_curated_sources(city_clean)
-            log_location_rank_mix(sorted_full, city_clean, province_clean)
-            log_top_ranked_with_location(sorted_full, city_clean, province_clean)
-            log_local_feed_summary(sorted_full, city_clean, province_clean)
-            page_rows = sorted_full[offset : offset + page_size]
-        # Local mode: do not attach a global "top 3" strip — it repeated the same ids on
-        # every page (summary logs + JSON) and was not part of the paginated slice.
-        top_stories = []
-    elif mode_clean == "local":
-        print(
-            "[/news] feed_mode=local missing city/province — using general Canada-wide feed"
-        )
-        total = count_articles()
-        page_rows = get_articles_page(offset, page_size)
-        top_stories = get_articles_top(TOP_STORIES_LIMIT)
+        total = len(sorted_full)
+        page_rows = sorted_full[offset : offset + page_size]
     else:
-        print("[/news] feed_mode=general")
         total = count_articles()
         page_rows = get_articles_page(offset, page_size)
-        # No global top-three strip: same ranked rows as pagination only (matches local mode).
-        top_stories = []
-    read_elapsed = time.time() - t_read
-
-    print(
-        f"[/news] db_page_query total_rows={total} offset={offset} limit={page_size} "
-        f"rows_returned={len(page_rows)} max_allowed_page={_max_page_number(total, page_size)}"
-    )
 
     pending_on_page = _count_pending(page_rows)
-    page1_warm_before_lazy = page == 1 and pending_on_page == 0
-
-    skip_lazy_fill = page == 1 and refresh_mode in (
-        "ingest_general",
-        "ingest_local",
-        "cold_start_general",
-        "cold_start_local",
-    )
-
-    t_lazy = time.time()
-    n_ready = 0
-    n_failed = 0
-
-    if skip_lazy_fill:
-        pass
-    elif pending_on_page > 0:
-        if not try_acquire_page_summarize(page, page_size=page_size, mode=mode_clean, city=city_clean, province=province_clean, search_q=search_q):
-            print(f"[lock] prevented duplicate page={page}")
-            print(f"[request] fallback_used page={page} reason=in_flight")
-        else:
-            threading.Thread(
-                target=_run_page_summaries_background,
-                args=(
-                    page,
-                    offset,
-                    page_size,
-                    mode_clean,
-                    city_clean,
-                    province_clean,
-                    search_q or None,
-                ),
-                daemon=True,
-            ).start()
-            page_rows, wait_ok = short_wait_for_page_summaries_ready(
+    if pending_on_page > 0:
+        scope = dict(
+            page_size=page_size,
+            mode=mode_clean,
+            city=city_clean,
+            province=province_clean,
+            search_q=search_q or None,
+        )
+        if try_acquire_page_summarize(page, **scope):
+            _request_bg_pool.submit(
+                _run_page_summaries_background,
                 page,
+                offset,
                 page_size,
-                mode=mode_clean,
-                city=city_clean,
-                province=province_clean,
-                search_q=search_q or None,
+                mode_clean,
+                city_clean,
+                province_clean,
+                search_q or None,
             )
-            if wait_ok:
-                print(
-                    f"[/news] page={page} request poll succeeded within "
-                    f"{REQUEST_POLL_WAIT_SECONDS:.2f}s — returning DB summaries"
-                )
-            else:
-                print(f"[request] fallback_used page={page} reason=timeout")
-    lazy_elapsed = time.time() - t_lazy
+            page_rows, _ = short_wait_for_page_summaries_ready(page, **scope)
 
-    page_rows, dup_page_n, dup_page_keys = dedupe_articles_stable(page_rows)
-    top_stories, dup_top_n, dup_top_keys = dedupe_articles_stable(top_stories)
-    if dup_page_n or dup_top_n:
-        print(
-            f"[/news] feed_dedupe removed page_rows={dup_page_n} top_stories={dup_top_n} "
-            f"sample_keys_page={dup_page_keys!r} sample_keys_top={dup_top_keys!r}"
-        )
-
-    _ensure_unique_images(page_rows, label=f"page:{page}")
-    _ensure_unique_images(top_stories, label=f"top:{page}")
-
-    if mode_clean == "general":
-        general_paginated_ids = [r.get("id") for r in page_rows]
-        print(
-            "[/news] general_paginated_ids "
-            f"page={page} ids={general_paginated_ids}"
-        )
-
-    n_page = len(page_rows)
-    print(
-        f"[/news] page_rows_final total_rows={total} offset={offset} limit={page_size} "
-        f"rows_returned={n_page}"
-    )
-
-    if sorted_full is not None:
-        local_paginated_ids = [r.get("id") for r in page_rows]
-        log_local_pagination_debug(
-            sorted_full,
-            page,
-            offset,
-            page_size,
-            page_rows,
-            city_clean or "",
-            province_clean or "",
-        )
-
-    for row in top_stories:
-        _apply_summary_for_display(row)
-        _strip_rss_excerpt(row)
+    page_rows, dup_n, dup_keys = dedupe_articles_stable(page_rows)
+    if dup_n:
+        print(f"[/news] feed_dedupe removed={dup_n} sample_keys={dup_keys!r}")
+    dedupe_story_images(page_rows)
 
     for row in page_rows:
         _apply_summary_for_display(row)
         _strip_rss_excerpt(row)
 
-    if mode_clean == "general" and general_paginated_ids is not None:
-        sent = [r.get("id") for r in page_rows]
-        print(
-            "[/news] general_ids_sent_to_summary_apply "
-            f"page={page} ids={sent} (page_rows_final only; no top_stories)"
-        )
-        if sent != general_paginated_ids:
-            print(
-                "[/news] WARN general id drift after summary apply: "
-                f"before={general_paginated_ids!r} after={sent!r}"
-            )
-
-    if sorted_full is not None and local_paginated_ids is not None:
-        print(
-            "[/news] local_ids_sent_to_summary_apply "
-            f"page={page} ids={local_paginated_ids} "
-            f"(top_stories strip skipped in local mode; only page rows)"
-        )
-
-    if search_q and need_local and city_clean and province_clean:
-        print(
-            "[/news] local_search_ids_sent_to_summary_apply "
-            f"page={page} ids={[r.get('id') for r in page_rows]}"
-        )
-
-    total_elapsed = time.time() - t_start
-    warm_flag = f" page1_warm_before_lazy={page1_warm_before_lazy}" if page == 1 else ""
-    skip_flag = f" lazy_fill_skipped={skip_lazy_fill}" if page == 1 else ""
-    ingest_flag = (
-        f" ingest_path_s={ingest_elapsed_s:.3f}" if ingest_elapsed_s > 0 else ""
-    )
-    print(
-        f"[/news] page={page} page_size_used={page_size} max_page_size={PAGE_SIZE} "
-        f"story_cursor={story_cursor} "
-        f"page_articles_loaded={n_page}{warm_flag}{skip_flag} "
-        f"pending_on_page_before={pending_on_page} summaries_ready_on_request={n_ready} "
-        f"summaries_failed_on_request={n_failed} refresh_mode={refresh_mode}{ingest_flag} "
-        f"db_read_s={read_elapsed:.3f} lazy_s={lazy_elapsed:.3f}s request_total_s={total_elapsed:.3f}s "
-        f"(ingest/story-buffer threads not included) ingress={n_ingress} saved={n_saved}"
-    )
-
     payload = {
         "articles": [_public_article(r) for r in page_rows],
-        "top_stories": [_public_article(r) for r in top_stories],
+        "top_stories": [],
     }
-    if need_local and city_clean and province_clean and local_feed_plan is not None:
+    if need_local and local_feed_plan is not None:
         payload["local_coverage"] = local_coverage_from_plan(local_feed_plan)
-    if mode_clean == "general" and general_paginated_ids is not None:
-        final_ids = [a.get("id") for a in payload["articles"]]
-        print(f"[/news] general_final_response_ids page={page} ids={final_ids}")
-        if final_ids != general_paginated_ids:
-            print(
-                "[/news] WARN general response id mismatch: "
-                f"final_response_ids={final_ids} general_paginated_ids={general_paginated_ids}"
-            )
-    if sorted_full is not None and local_paginated_ids is not None:
-        final_ids = [a.get("id") for a in payload["articles"]]
-        print(f"[/news] local_final_response_ids page={page} ids={final_ids}")
-        if final_ids != local_paginated_ids:
-            print(
-                "[/news] WARN local response id mismatch: "
-                f"final_response_ids={final_ids} paginated_ids_this_page={local_paginated_ids}"
-            )
-    if search_q and need_local and city_clean and province_clean:
-        print(
-            "[/news] local_search_final_response_ids "
-            f"page={page} ids={[a.get('id') for a in payload['articles']]}"
-        )
 
     _schedule_story_buffer_prewarm(
         story_cursor, total, city_clean, province_clean, mode_clean
     )
 
-    cache_control = "no-store"
+    print(
+        f"[/news] mode={mode_clean} page={page} q={search_q!r} total={total} "
+        f"rows={len(page_rows)} pending_before={pending_on_page} "
+        f"refresh_pending={refresh_pending} time_s={time.time() - t_start:.3f}"
+    )
     return JSONResponse(
         content=jsonable_encoder(payload),
         headers={
             "X-Total-Count": str(total),
             "X-Refresh-Pending": "true" if refresh_pending else "false",
-            "Cache-Control": cache_control,
+            # Deliberately uncached: the client re-polls for freshness (see 6bff1e9).
+            "Cache-Control": "no-store",
         },
     )
 
@@ -1251,11 +919,15 @@ def daily_brief():
 
 
 @app.post("/ingest/run")
-def ingest_run():
+def ingest_run(x_ingest_token: Optional[str] = Header(None)):
     """
     Manual trigger: same merge ingest as the background loop (insert new links only).
-    For testing / ops — does not replace GET /news?refresh=true full refresh.
+    Requires the X-Ingest-Token header to match INGEST_TOKEN; disabled when it is unset.
     """
+    if not INGEST_TOKEN or not hmac.compare_digest(
+        (x_ingest_token or "").encode(), INGEST_TOKEN.encode()
+    ):
+        raise HTTPException(status_code=404)
     try:
         payload = _run_background_general_merge()
         return JSONResponse(content=jsonable_encoder(payload))

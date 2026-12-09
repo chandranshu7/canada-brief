@@ -2,7 +2,11 @@
 
 import { useCallback, useEffect, useState } from "react";
 import type { Article } from "@/lib/types";
-import { fetchDailyBrief, type DailyBriefStory } from "@/lib/api";
+import {
+  fetchDailyBrief,
+  type DailyBriefResponse,
+  type DailyBriefStory,
+} from "@/lib/api";
 import { formatPublishedDisplay } from "@/lib/formatPublished";
 import { getHeroImageDisplay, getVideoThumbnailUrl } from "@/lib/heroImage";
 import { DailyBriefSkeleton } from "./DailyBriefSkeleton";
@@ -49,6 +53,8 @@ type DailyBriefCardProps = {
   apiBaseUrl: string;
   reloadNonce: number;
   onArticleOpen: (article: Article) => void;
+  /** Server-prefetched brief: rendered immediately, then refreshed. */
+  initialData?: DailyBriefResponse | null;
 };
 
 function storyToArticle(s: DailyBriefStory): Article {
@@ -83,23 +89,28 @@ export function DailyBriefCard({
   apiBaseUrl,
   reloadNonce,
   onArticleOpen,
+  initialData = null,
 }: DailyBriefCardProps) {
-  const [stories, setStories] = useState<DailyBriefStory[]>([]);
-  const [headerLine, setHeaderLine] = useState<string | null>(null);
-  const [readLabel, setReadLabel] = useState<string>("");
-  const [loading, setLoading] = useState(true);
+  const [stories, setStories] = useState<DailyBriefStory[]>(
+    initialData?.stories ?? [],
+  );
+  const [headerLine, setHeaderLine] = useState<string | null>(
+    initialData ? formatBriefTitleLine(initialData.brief_date) : null,
+  );
+  const [readLabel, setReadLabel] = useState<string>(
+    initialData?.estimated_read_time_label || "",
+  );
+  // Skeleton only until the first brief is shown; refreshes keep it on screen.
+  const [loading, setLoading] = useState(!initialData);
 
   const load = useCallback(async () => {
-    setLoading(true);
     try {
       const data = await fetchDailyBrief(apiBaseUrl);
       setStories(data.stories ?? []);
       setHeaderLine(formatBriefTitleLine(data.brief_date));
       setReadLabel(data.estimated_read_time_label || "");
     } catch {
-      setStories([]);
-      setHeaderLine(null);
-      setReadLabel("");
+      // Keep whatever brief is already showing.
     } finally {
       setLoading(false);
     }

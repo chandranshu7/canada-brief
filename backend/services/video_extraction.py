@@ -6,7 +6,6 @@ Supports YouTube, Vimeo, and other common video platforms.
 
 import re
 from typing import Optional
-from urllib.parse import parse_qs, urlparse
 
 
 def extract_video_url(html_content: str, article_link: str) -> Optional[str]:

@@ -7,11 +7,12 @@ returns ready-to-save article dicts, including a fast local summary.
 
 import asyncio
 import hashlib
+from concurrent.futures import ThreadPoolExecutor
 import os
 import re
 import time
-from collections import Counter, defaultdict
-from datetime import datetime
+from collections import Counter
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
@@ -26,7 +27,7 @@ from services.source_registry import (
     registry_stats,
 )
 from services.topic_classification import assign_topic_category
-from services.video_extraction import extract_video_url, get_video_thumbnail_url
+from services.video_extraction import extract_video_url
 
 # Feed RSS fetch: keep tight so one slow host does not block the whole refresh.
 REQUEST_TIMEOUT = 5
@@ -36,15 +37,15 @@ FEED_FETCH_ASYNC_TIMEOUT_SEC = float(REQUEST_TIMEOUT) + 4.0
 # Article page fetch (og:image only): separate, slightly shorter timeout.
 IMAGE_PAGE_TIMEOUT = 4
 
-# Keep refresh/cold-start latency bounded by limiting synchronous image scraping.
-MAX_SYNC_IMAGE_ENRICH_PER_INGEST = int(
-    os.environ.get("MAX_SYNC_IMAGE_ENRICH_PER_INGEST", "15")
-)
+# Article pages fetched in parallel for og:image (ingest runs in the background).
+IMAGE_FETCH_WORKERS = max(1, int(os.environ.get("IMAGE_FETCH_WORKERS", "8")))
+# Of each ingest batch, at most this share may be Google News items: they carry no
+# article text or image, so a feed dominated by them is mostly bare headlines.
+GOOGLE_NEWS_MAX_SHARE = float(os.environ.get("GOOGLE_NEWS_MAX_SHARE", "0.35"))
 
 # After dedupe + sort, cap how many stories we ingest (cluster + store). No bulk AI here.
 MAX_INGEST_ARTICLES = 150
 
-# Legacy cap removed: all stories run the image pipeline; repeated URLs use _PAGE_IMAGE_CACHE.
 
 # Browser-like headers reduce 403/blocked responses from some CDNs and news sites.
 HTTP_HEADERS = {
@@ -60,12 +61,6 @@ HTML_PAGE_HEADERS = {
     **HTTP_HEADERS,
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
 }
-
-# When no image is found anywhere else, every story still gets a valid URL.
-GLOBAL_FALLBACK_IMAGE_URL = (
-    "https://images.unsplash.com/photo-1504711434969-e33886168f5c"
-    "?auto=format&fit=crop&w=1200&q=60"
-)
 
 # In-process cache: normalized article URL -> (image_url, "og"|"html"|"").
 _PAGE_IMAGE_CACHE: Dict[str, Tuple[str, str]] = {}
@@ -110,7 +105,7 @@ def _extract_published(entry) -> (datetime, str):
     Best-effort extraction of a published datetime and display string.
     Falls back to current time if the feed doesn't provide a usable date.
     """
-    now = datetime.utcnow()
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
 
     if hasattr(entry, "published_parsed") and entry.published_parsed:
         try:
@@ -467,27 +462,22 @@ def _resolve_publisher_url_for_image(link: str) -> Tuple[str, str]:
         return u, "failed"
 
 
-_PLACEHOLDER_IMAGE_URLS: Tuple[str, ...] = (
-    "https://images.unsplash.com/photo-1504711434969-e33886168f5c"
-    "?auto=format&fit=crop&w=1200&q=60",
-    "https://images.unsplash.com/photo-1585829365295-ab7cd400c167"
-    "?auto=format&fit=crop&w=1200&q=60",
-    "https://images.unsplash.com/photo-1495020689067-958852a7765e"
-    "?auto=format&fit=crop&w=1200&q=60",
-    "https://images.unsplash.com/photo-1451187580459-43490279c0fa"
-    "?auto=format&fit=crop&w=1200&q=60",
-)
-
-
-def _category_placeholder_image_url(article: Dict[str, Any]) -> str:
-    """Deterministic placeholder when no article image is available (editorial, not empty)."""
-    cat = (article.get("topic_category") or article.get("category") or "").lower()
-    src = (article.get("source") or "").lower()
-    title = (article.get("title") or "").lower()
-    link = (article.get("link") or "").lower()
-    h = hashlib.md5(f"{cat}|{src}|{title}|{link}".encode("utf-8")).hexdigest()
-    idx = int(h[:8], 16) % len(_PLACEHOLDER_IMAGE_URLS)
-    return _PLACEHOLDER_IMAGE_URLS[idx]
+def is_usable_story_image(url: str) -> bool:
+    """
+    False for images that misrepresent a story: the old Unsplash stock placeholders and
+    Google-hosted logos/thumbnails (what a Google News link resolves to). No image is
+    better: the client renders text-only cards and its own brief artwork.
+    """
+    u = (url or "").strip()
+    if not _looks_valid_http_url(u):
+        return False
+    host = (urlparse(u).hostname or "").lower()
+    return not (
+        host == "images.unsplash.com"
+        or host.endswith("googleusercontent.com")
+        or host.endswith("gstatic.com")
+        or host.endswith("google.com")
+    )
 
 
 def _resolve_ingest_image(
@@ -534,8 +524,7 @@ def _resolve_ingest_image(
         if _looks_valid_http_url(out):
             return out, "html"
 
-    ph = _category_placeholder_image_url(article)
-    return ph, "placeholder"
+    return "", "none"
 
 
 def _page_cache_evict_if_needed() -> None:
@@ -632,17 +621,6 @@ def _cached_page_image_for_link(link: str) -> Tuple[str, str]:
     _page_cache_evict_if_needed()
     _PAGE_IMAGE_CACHE[key] = (u, src)
     return (u, src)
-
-
-def _publisher_site_fallback_url(link: str) -> str:
-    """Favicon from article hostname (publisher-specific). Always https."""
-    try:
-        netloc = urlparse((link or "").strip()).netloc
-        if netloc:
-            return f"https://www.google.com/s2/favicons?domain={netloc}&sz=256"
-    except Exception:
-        pass
-    return GLOBAL_FALLBACK_IMAGE_URL
 
 
 def _looks_valid_http_url(url: str) -> bool:
@@ -1064,6 +1042,22 @@ def _maybe_log_cbc_source_debug(
     )
 
 
+def _google_news_publisher(entry, link: str) -> str:
+    """Publisher name from a Google News item's <source> tag ('' for other feeds)."""
+    if not _is_google_news_bridge_url(link):
+        return ""
+    src = entry.get("source") or {}
+    return (src.get("title") or "").strip() if hasattr(src, "get") else ""
+
+
+def _strip_publisher_suffix(title: str, publisher: str) -> str:
+    """'Headline - Publisher' -> 'Headline' (Google News appends the outlet to every title)."""
+    suffix = f" - {publisher}"
+    if publisher and title.endswith(suffix):
+        return title[: -len(suffix)].strip() or title
+    return title
+
+
 def _parse_feed_response(
     source_name: str,
     _feed_url: str,
@@ -1087,8 +1081,15 @@ def _parse_feed_response(
                 continue
 
             published_dt, published_str = _extract_published(entry)
+            publisher = _google_news_publisher(entry, link)
+            if publisher:
+                # Keep the outlet out of the title: it breaks duplicate clustering
+                # ("... - CBC" vs "... - CTV") and repeats the source line.
+                title = _strip_publisher_suffix(title, publisher)
             headline = title or link
-            article_text = _entry_text_for_summary(entry)
+            # Google News descriptions are just "headline + outlet" (or a list of
+            # related headlines), never real article text.
+            article_text = "" if publisher else _entry_text_for_summary(entry)
             # Summary filled once after clustering in ingest (deterministic; no AI).
             summary = ""
             region = infer_region(headline, article_text)
@@ -1110,7 +1111,7 @@ def _parse_feed_response(
             video_url = extract_video_url(entry_html_content, link) or ""
 
             feed_label = specific_source_label(source_name)
-            label = refine_article_source(link, feed_label)
+            label = publisher or refine_article_source(link, feed_label)
             source_group = infer_source_group(label)
             if label.lower().startswith("cbc"):
                 source_group = "CBC"
@@ -1149,29 +1150,6 @@ def _parse_feed_response(
     valid_count = len(items)
     print(f"[fetch_news] {source_name}: valid_articles_added={valid_count}")
     return items
-
-
-def fetch_feed(source_name: str, url: str) -> List[Dict]:
-    """
-    Fetch and parse a single RSS feed and return a list of normalized article dicts.
-    Each article includes:
-      title, summary, source, link, published, category, topic_category, region, image_url
-    """
-    print(f"[fetch_news] Fetching {source_name} ({url})")
-    t_req_start = time.time()
-    try:
-        resp = requests.get(
-            url, timeout=REQUEST_TIMEOUT, headers=HTTP_HEADERS
-        )
-        elapsed = time.time() - t_req_start
-        status_code = resp.status_code
-        print(f"[fetch_news] {source_name}: status={status_code}, time={elapsed:.3f}s")
-        resp.raise_for_status()
-    except Exception as e:
-        print(f"[fetch_news] {source_name}: skipped due to error: {e}")
-        return []
-
-    return _parse_feed_response(source_name, url, resp.content, None)
 
 
 def _fetch_single_registry_feed(
@@ -1315,6 +1293,38 @@ def _run_parallel_feed_fetch(
     return all_items
 
 
+def select_ingest_batch(
+    items: List[Dict], *, local: bool, limit: int = MAX_INGEST_ARTICLES
+) -> List[Dict]:
+    """
+    Pick the stories to ingest from a newest-first list.
+
+    - Local mode: city-level feed items go first, so a city's own (smaller, often
+      older) feeds aren't crowded out by hundreds of fresh national items.
+    - Google News items fill at most GOOGLE_NEWS_MAX_SHARE of the batch, unless there
+      aren't enough other stories to fill it.
+    """
+    def is_city(a: Dict) -> bool:
+        return (a.get("coverage_level") or "").strip().lower() == "city"
+
+    ordered = sorted(items, key=lambda a: not is_city(a)) if local else list(items)
+    google_cap = int(limit * max(0.0, min(1.0, GOOGLE_NEWS_MAX_SHARE)))
+    picked: List[Dict] = []
+    overflow: List[Dict] = []
+    n_google = 0
+    for a in ordered:
+        if len(picked) >= limit:
+            break
+        if _is_google_news_bridge_url(a.get("link") or ""):
+            if n_google >= google_cap:
+                overflow.append(a)
+                continue
+            n_google += 1
+        picked.append(a)
+    picked.extend(overflow[: limit - len(picked)])
+    return picked
+
+
 def _ingest_pipeline_from_entries(
     entries: List[SourceEntry],
     *,
@@ -1449,7 +1459,7 @@ def _ingest_pipeline_from_entries(
     print(f"[fetch_news] [{log_prefix}] sources_after_dedupe={sources_after_dedupe}")
 
     deduped.sort(
-        key=lambda item: item.get("published_raw", datetime.utcnow()),
+        key=lambda item: item.get("published_raw", datetime.now(timezone.utc).replace(tzinfo=None)),
         reverse=True,
     )
 
@@ -1477,7 +1487,7 @@ def _ingest_pipeline_from_entries(
         f"{dict(sorted(kept_by_key.items(), key=lambda x: x[0]))}"
     )
 
-    limited = canadian_deduped[:MAX_INGEST_ARTICLES]
+    limited = select_ingest_batch(canadian_deduped, local=(log_prefix == "local"))
     dedupe_s = time.time() - t_dedupe_start
     diag["after_pipeline_dedupe"] = len(deduped)
     diag["after_canadian_filter"] = len(canadian_deduped)
@@ -1495,39 +1505,31 @@ def _ingest_pipeline_from_entries(
 
     t_image_start = time.time()
     image_source_counts: Counter[str] = Counter()
-    seen_image_urls: set[str] = set()
-    for idx, article in enumerate(limited):
-        link = (article.get("link") or "").strip()
+
+    def _image_for(article: Dict) -> Tuple[str, str]:
         raw = (article.get("image_url") or "").strip()
-        image_source = "feed"
+        if is_usable_story_image(raw):
+            return raw, "feed"
+        if _is_google_news_bridge_url(article.get("link") or ""):
+            # Google News links only resolve to Google's own page (logo, no og:image).
+            return "", "google_news_none"
+        url, tag = _resolve_ingest_image(article, log_prefix, 0)
+        return (url, tag) if is_usable_story_image(url) else ("", "none")
 
-        if not _looks_valid_http_url(raw):
-            if idx < max(0, MAX_SYNC_IMAGE_ENRICH_PER_INGEST):
-                raw, image_source = _resolve_ingest_image(article, log_prefix, idx)
-            else:
-                raw = _category_placeholder_image_url(article)
-                image_source = "placeholder_deferred"
+    with ThreadPoolExecutor(max_workers=IMAGE_FETCH_WORKERS) as pool:
+        resolved = list(pool.map(_image_for, limited))
 
-        if not _looks_valid_http_url(raw):
-            raw = _category_placeholder_image_url(article)
-            image_source = "placeholder"
-
-        # Avoid visually repetitive feeds when many rows resolve to the same image URL.
-        norm_img = (raw or "").strip().lower()
+    seen_image_urls: set[str] = set()
+    for article, (raw, image_source) in zip(limited, resolved):
+        # The same photo on several cards reads as a bug; keep it on the first only.
+        norm_img = raw.lower()
         if norm_img and norm_img in seen_image_urls:
-            raw = _category_placeholder_image_url(article)
-            image_source = "placeholder_duplicate_image"
-            norm_img = raw.lower()
+            raw, image_source = "", "duplicate_image_dropped"
         if norm_img:
             seen_image_urls.add(norm_img)
-
         article.pop("_image_html_fallback", None)
         article["image_url"] = raw
         image_source_counts[image_source] += 1
-        print(
-            f"[fetch_news] [{log_prefix}] image_final image_source={image_source} "
-            f"idx={idx} link={link[:100]!r} url={raw[:140]!r}"
-        )
     image_s = time.time() - t_image_start
     print(
         f"[fetch_news] [{log_prefix}] image_source_counts "
@@ -1567,19 +1569,6 @@ def _ingest_pipeline_from_entries(
     return trimmed, diag
 
 
-def fetch_general_feeds() -> List[Dict]:
-    """
-    General mode: national + major regional feeds (include_in_general). Stored in `news`.
-    """
-    ge = get_general_feed_entries_for_ingest()
-    print(
-        f"[fetch_news] general_mode: using {len(ge)} sources "
-        f"(national + regional anchors from registry)"
-    )
-    items, _diag = _ingest_pipeline_from_entries(ge, log_prefix="general")
-    return items
-
-
 def fetch_general_feeds_with_diagnostics() -> Tuple[List[Dict], Dict[str, Any]]:
     """Same as fetch_general_feeds plus a diagnostics dict (merge ingest / POST /ingest/run)."""
     ge = get_general_feed_entries_for_ingest()
@@ -1617,6 +1606,3 @@ def fetch_local_feeds(city: str, province: str) -> List[Dict]:
     return items
 
 
-def fetch_all_feeds() -> List[Dict]:
-    """Backward-compatible alias for General-mode ingest."""
-    return fetch_general_feeds()

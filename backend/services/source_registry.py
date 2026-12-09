@@ -87,25 +87,28 @@ def _S(
     )
 
 
-# (display city, province, global/cbc/citynews URL slug segment)
-_METRO_SLUGS: Tuple[Tuple[str, str, str], ...] = (
-    ("Ottawa", "Ontario", "ottawa"),
-    ("Toronto", "Ontario", "toronto"),
-    ("Montreal", "Quebec", "montreal"),
-    ("Vancouver", "British Columbia", "vancouver"),
-    ("Calgary", "Alberta", "calgary"),
-    ("Edmonton", "Alberta", "edmonton"),
-    ("Winnipeg", "Manitoba", "winnipeg"),
-    ("Halifax", "Nova Scotia", "halifax"),
-    ("Regina", "Saskatchewan", "regina"),
-    ("Saskatoon", "Saskatchewan", "saskatoon"),
+# (display city, province, Global slug, CBC slug, CityNews subdomain or None).
+# Outlets name feeds differently (CBC has no rss-canada-vancouver/winnipeg/halifax/regina;
+# CityNews has no Regina/Saskatoon site). All URLs verified 200 on 2026-12-09.
+_METRO_SLUGS: Tuple[Tuple[str, str, str, str, Optional[str]], ...] = (
+    ("Ottawa", "Ontario", "ottawa", "ottawa", "ottawa"),
+    ("Toronto", "Ontario", "toronto", "toronto", "toronto"),
+    ("Montreal", "Quebec", "montreal", "montreal", "montreal"),
+    ("Vancouver", "British Columbia", "bc", "britishcolumbia", "vancouver"),
+    ("Calgary", "Alberta", "calgary", "calgary", "calgary"),
+    ("Edmonton", "Alberta", "edmonton", "edmonton", "edmonton"),
+    ("Winnipeg", "Manitoba", "winnipeg", "manitoba", "winnipeg"),
+    ("Halifax", "Nova Scotia", "halifax", "novascotia", "halifax"),
+    ("Regina", "Saskatchewan", "regina", "saskatchewan", None),
+    ("Saskatoon", "Saskatchewan", "saskatoon", "saskatoon", None),
 )
 
 
 def _metro_city_entries() -> List[SourceEntry]:
     """CBC + Global + CityNews anchors per metro (Local + tagging); not in General pool."""
     rows: List[SourceEntry] = []
-    for city, prov, slug in _METRO_SLUGS:
+    for city, prov, global_slug, cbc_slug, citynews_slug in _METRO_SLUGS:
+        slug = city.lower()  # registry key prefix (unchanged from before)
         cbc_active = slug != "ottawa"  # Ottawa CBC URL often flaky; Global remains primary.
         rows.append(
             _S(
@@ -114,7 +117,7 @@ def _metro_city_entries() -> List[SourceEntry]:
                 prov,
                 f"Global News {city}",
                 "Global",
-                f"https://globalnews.ca/{slug}/feed/",
+                f"https://globalnews.ca/{global_slug}/feed/",
                 COVERAGE_CITY,
                 10,
                 include_in_general=False,
@@ -127,13 +130,15 @@ def _metro_city_entries() -> List[SourceEntry]:
                 prov,
                 f"CBC {city}",
                 "CBC",
-                f"https://www.cbc.ca/webfeed/rss/rss-canada-{slug}",
+                f"https://www.cbc.ca/webfeed/rss/rss-canada-{cbc_slug}",
                 COVERAGE_CITY,
                 11,
                 active=cbc_active,
                 include_in_general=False,
             )
         )
+        if citynews_slug is None:
+            continue
         rows.append(
             _S(
                 f"{slug}_citynews_city",
@@ -141,7 +146,7 @@ def _metro_city_entries() -> List[SourceEntry]:
                 prov,
                 f"CityNews {city}",
                 "CityNews",
-                f"https://{slug}.citynews.ca/feed/",
+                f"https://{citynews_slug}.citynews.ca/feed/",
                 COVERAGE_CITY,
                 12,
                 include_in_general=False,
@@ -170,7 +175,7 @@ def _province_regional_entries() -> List[SourceEntry]:
             "Alberta",
             "CBC Alberta",
             "CBC",
-            "https://www.cbc.ca/webfeed/rss/rss-canada-alberta",
+            "https://www.cbc.ca/webfeed/rss/rss-canada-edmonton",  # no province feed
             COVERAGE_PROVINCE,
             21,
             include_in_general=True,
@@ -203,7 +208,7 @@ def _province_regional_entries() -> List[SourceEntry]:
             "Ontario",
             "CBC Ontario",
             "CBC",
-            "https://www.cbc.ca/webfeed/rss/rss-canada-ontario",
+            "https://www.cbc.ca/webfeed/rss/rss-canada-toronto",  # no province feed
             COVERAGE_PROVINCE,
             22,
             active=True,
@@ -215,7 +220,7 @@ def _province_regional_entries() -> List[SourceEntry]:
             "Ontario",
             "Global News Ontario",
             "Global",
-            "https://globalnews.ca/ontario/feed/",
+            "https://globalnews.ca/toronto/feed/",  # /ontario/feed/ is 404
             COVERAGE_PROVINCE,
             23,
             include_in_general=True,
@@ -226,7 +231,7 @@ def _province_regional_entries() -> List[SourceEntry]:
             "Quebec",
             "CBC Quebec",
             "CBC",
-            "https://www.cbc.ca/webfeed/rss/rss-canada-quebec",
+            "https://www.cbc.ca/webfeed/rss/rss-canada-montreal",  # no province feed
             COVERAGE_PROVINCE,
             22,
             active=True,

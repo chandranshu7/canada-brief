@@ -14,7 +14,7 @@ from bs4 import BeautifulSoup
 
 # Target length for card-style summaries (characters).
 _SUMMARY_MIN_LEN = 180
-_SUMMARY_MAX_LEN = 220
+_SUMMARY_MAX_LEN = 340
 
 DEFAULT_SUMMARY_FALLBACK = "Read the full story for more details."
 
@@ -52,6 +52,11 @@ def clamp_summary_display(text: str, max_len: int = _SUMMARY_MAX_LEN) -> str:
     if len(normalized) <= max_len:
         return normalized
     cut = s[:max_len - 1]
+    # End on the last full sentence when that keeps most of the text: a summary that
+    # stops at "a special unit formed to police…" reads as broken.
+    ends = [m.end() for m in re.finditer(r"[.!?][\"'’”)]?(?=\s)", s[: max_len + 1])]
+    if ends and ends[-1] >= 40:
+        return s[: ends[-1]].strip()
     sp = cut.rfind(" ")
     if sp > max_len // 2:
         cut = cut[:sp]

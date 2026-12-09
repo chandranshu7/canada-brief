@@ -29,9 +29,9 @@ def test_page_locks_are_scoped():
         coordinator.release_page_summarize(1, mode='local', city='Toronto', province='Ontario')
 
 
-@pytest.mark.parametrize('s', ['x' * 220, 'x' * 221, 'abc ' * 80])
+@pytest.mark.parametrize('s', ['x' * 340, 'x' * 341, 'abc ' * 120])
 def test_summary_length_cap(s):
-    assert len(clamp_summary_display(s)) <= 220
+    assert len(clamp_summary_display(s)) <= 340
 
 
 def test_pagination_and_search(article):
@@ -185,3 +185,153 @@ def test_general_refresh_coalesces_requests(monkeypatch):
     assert main._schedule_general_ingest()
     assert not main._schedule_general_ingest()
     assert len(starts) == 1
+
+
+def test_ingest_endpoint_requires_token(monkeypatch):
+    import main
+    from fastapi.testclient import TestClient
+    ran = []
+    monkeypatch.setattr(main, '_run_background_general_merge', lambda: ran.append(1) or {'ok': True})
+    client = TestClient(main.app)
+    monkeypatch.setattr(main, 'INGEST_TOKEN', '')
+    assert client.post('/ingest/run', headers={'X-Ingest-Token': ''}).status_code == 404
+    monkeypatch.setattr(main, 'INGEST_TOKEN', 'secret')
+    assert client.post('/ingest/run').status_code == 404
+    assert client.post('/ingest/run', headers={'X-Ingest-Token': 'wrong'}).status_code == 404
+    assert client.post('/ingest/run', headers={'X-Ingest-Token': 'secret'}).status_code == 200
+    assert ran == [1]
+
+
+def test_refresh_param_no_longer_wipes_feed(article, monkeypatch):
+    import main
+    from fastapi.testclient import TestClient
+    db.save_news_items([article])
+    monkeypatch.setattr(main, '_schedule_story_buffer_prewarm', lambda *a: None)
+    monkeypatch.setattr(main, '_schedule_general_ingest', lambda: False)
+    assert TestClient(main.app).get('/news?refresh=true').status_code == 200
+    assert db.count_articles() == 1
+
+
+def test_unknown_city_falls_back_to_general(article, monkeypatch):
+    import main
+    from fastapi.testclient import TestClient
+    db.save_news_items([article])
+    local = []
+    monkeypatch.setattr(main, '_schedule_local_ingest', lambda *a: local.append(a))
+    monkeypatch.setattr(main, '_schedule_general_ingest', lambda: False)
+    monkeypatch.setattr(main, '_schedule_story_buffer_prewarm', lambda *a: None)
+    client = TestClient(main.app)
+    r = client.get('/news?mode=local&city=Nowhereville&province=Ontario')
+    assert r.json()['articles'][0]['title'] == article['title'] and 'local_coverage' not in r.json()
+    assert local == []
+    client.get('/news?mode=local&city=Ottawa&province=Ontario')
+    assert local == [('Ottawa', 'Ontario')]
+
+
+def test_prune_old_articles(article):
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc)
+    db.save_news_items([
+        {**article, 'link': 'https://example.com/old', 'last_updated_at': (now - timedelta(days=10)).isoformat()},
+        {**article, 'title': 'New', 'link': 'https://example.com/new', 'last_updated_at': now.isoformat()},
+    ])
+    assert db.prune_old_articles(7) == 1
+    assert db.get_articles_page(0, 5)[0]['title'] == 'New'
+
+
+def test_init_db_never_drops_on_schema_mismatch(article, monkeypatch):
+    db.save_news_items([article])
+    monkeypatch.setattr(db, '_schema_ok', lambda engine: False)
+    with pytest.raises(RuntimeError):
+        db.init_db()
+    assert db.count_articles() == 1
+
+
+def test_google_news_publisher_is_source_and_dupes_cluster(monkeypatch):
+    from services import fetch_news
+    from services.story_clustering import cluster_articles
+    monkeypatch.setattr(fetch_news.requests, 'get', lambda *a, **k: (_ for _ in ()).throw(RuntimeError('offline')))
+    item = '''<item><title>Bank of Canada expected to pause in 2027 after back-to-back rate hikes - {pub}</title>
+      <link>https://news.google.com/rss/articles/{n}</link><pubDate>Wed, 09 Dec 2026 20:05:34 GMT</pubDate>
+      <description>&lt;a href="x"&gt;Bank of Canada expected to pause&lt;/a&gt; {pub}</description>
+      <source url="https://example.com">{pub}</source></item>'''
+    rss = ('<rss version="2.0"><channel><title>G</title>' + item.format(pub='Yahoo! Finance Canada', n=1)
+           + item.format(pub='thecanadianpressnews.ca', n=2) + '</channel></rss>').encode()
+    rows = fetch_news._parse_feed_response('Google News — Canada', 'https://news.google.com/rss', rss)
+    assert [r['title'] for r in rows] == ['Bank of Canada expected to pause in 2027 after back-to-back rate hikes'] * 2
+    assert [r['source'] for r in rows] == ['Yahoo! Finance Canada', 'thecanadianpressnews.ca']
+    assert all(r['rss_excerpt'] == '' for r in rows)
+    assert len(cluster_articles(rows)) == 1
+
+
+def test_summary_that_repeats_title_is_dropped():
+    from services.summarize import display_summary_for_response
+    title = 'Bank of Canada raises key interest rate to 2.75%'
+    assert display_summary_for_response(title=title, summary=title + ' CBC.', rss_excerpt=None, summary_status='ready')[0] == ''
+    real = 'The central bank raised rates for a second straight meeting, citing inflation at 3.1 per cent.'
+    assert display_summary_for_response(title=title, summary=real, rss_excerpt=None, summary_status='ready')[0] == real
+
+
+# --- reader-facing quality -------------------------------------------------------
+
+def test_ingest_batch_puts_city_first_and_caps_google_news():
+    from services import fetch_news as fn
+
+    g = [{"link": f"https://news.google.com/rss/articles/{i}", "coverage_level": "national"} for i in range(20)]
+    nat = [{"link": f"https://cbc.ca/n/{i}", "coverage_level": "national"} for i in range(5)]
+    city = [{"link": f"https://globalnews.ca/regina/{i}", "coverage_level": "city"} for i in range(3)]
+    items = g + nat + city  # newest first: city items are oldest
+
+    out = fn.select_ingest_batch(items, local=True, limit=10)
+    assert out[:3] == city
+    assert len(out) == 10
+    assert sum("news.google" in a["link"] for a in out) == 3  # 35% of 10
+    # When there aren't enough other stories, Google News fills the rest.
+    assert len(fn.select_ingest_batch(g, local=False, limit=10)) == 10
+
+
+def test_stock_and_google_images_are_not_story_images():
+    from services.fetch_news import is_usable_story_image
+    from services.daily_brief import dedupe_story_images
+
+    assert is_usable_story_image("https://i.cbc.ca/photo.jpg")
+    assert not is_usable_story_image("https://images.unsplash.com/photo-1?w=1200")
+    assert not is_usable_story_image("https://lh3.googleusercontent.com/abc=s0-w300")
+    assert not is_usable_story_image("")
+    rows = [
+        {"image_url": "https://i.cbc.ca/a.jpg"},
+        {"image_url": "https://i.cbc.ca/a.jpg?x=1"},
+        {"image_url": "https://images.unsplash.com/photo-1"},
+    ]
+    dedupe_story_images(rows)
+    assert [r["image_url"] for r in rows] == ["https://i.cbc.ca/a.jpg", "", ""]
+
+
+def test_long_summary_ends_on_a_full_sentence():
+    from services.deterministic_summary import clamp_summary_display
+
+    text = (
+        "The RCMP agreed with most recommendations in the report. It said a special unit "
+        "formed to police protests would be reviewed by the province next year, along with "
+        "its funding and training standards for every officer in the province, plus a "
+        "separate review of how the unit shared intelligence with private security firms "
+        "working for resource companies across the north of the province."
+    )
+    assert clamp_summary_display(text) == "The RCMP agreed with most recommendations in the report."
+
+
+def test_page_description_ignores_google_pages():
+    from services.summarize import _fetch_page_description
+
+    assert _fetch_page_description("https://news.google.com/rss/articles/abc") == ""
+
+
+def test_topic_headline_beats_generic_canada_section():
+    from services.topic_classification import assign_topic_category
+
+    def cat(title, link="https://www.cbc.ca/news/canada/x-1.2"):
+        return assign_topic_category({"title": title, "link": link})
+
+    assert cat("Carney won't attend Modi's Toronto stadium rally") == "Politics"
+    assert cat("Spotify cuts about 400 jobs") == "Business"
+    assert cat("Gus the tortoise is back at the museum") == "Canada"
