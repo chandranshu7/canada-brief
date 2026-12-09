@@ -6,6 +6,7 @@ import {
   API_BASE,
   DEFAULT_PAGE_SIZE,
   fetchNewsPage,
+  type DailyBriefResponse,
   type FetchNewsPageResult,
 } from "@/lib/api";
 import { dedupeFeedArticlesStable } from "@/lib/feedDedupe";
@@ -75,9 +76,10 @@ function debugFeedState(label: string, payload: Record<string, unknown>) {
 
 type NewsFeedProps = {
   initialPage?: FetchNewsPageResult | null;
+  initialBrief?: DailyBriefResponse | null;
 };
 
-export function NewsFeed({ initialPage = null }: NewsFeedProps) {
+export function NewsFeed({ initialPage = null, initialBrief = null }: NewsFeedProps) {
   const [pool, setPool] = useState<Article[]>(() =>
     dedupeFeedArticlesStable(initialPage?.articles ?? []).items,
   );
@@ -786,6 +788,7 @@ export function NewsFeed({ initialPage = null }: NewsFeedProps) {
                   apiBaseUrl={API_BASE}
                   reloadNonce={briefRevision}
                   onArticleOpen={handleOpenArticle}
+                  initialData={initialBrief}
                 />
               )}
 

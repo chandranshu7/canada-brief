@@ -156,10 +156,11 @@ export type DailyBriefResponse = {
 
 export async function fetchDailyBrief(
   apiBase?: string,
+  timeoutMs = 15_000,
 ): Promise<DailyBriefResponse> {
   const base = (apiBase ?? API_BASE).replace(/\/$/, "");
   // Bypass older CDN responses from before no-store freshness checks.
-  const res = await fetch(`${base}/daily-brief?v=3`, { cache: "no-store", signal: AbortSignal.timeout(15_000) });
+  const res = await fetch(`${base}/daily-brief?v=3`, { cache: "no-store", signal: AbortSignal.timeout(timeoutMs) });
   if (!res.ok) {
     throw new Error(`Failed to load Daily Brief (${res.status})`);
   }

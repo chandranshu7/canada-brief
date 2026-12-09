@@ -106,7 +106,7 @@ Use freely for learning and portfolio demos; respect the terms of the underlying
 
 ## Feed freshness
 
-Each page visit requests the current feed without browser/CDN response caching. Server-rendered stories remain visible while the client checks for updates. The client checks again every 60 seconds while visible, and when returning to the tab (focus events within five seconds are coalesced). Pending ingestion is polled every four seconds for up to one minute; failures keep previously loaded stories and show a retry message. The daily brief reloads after the feed check finishes.
+The server render reuses the last good first page and daily brief for up to 30 seconds (refreshed in the background), so the page appears immediately even when the API is slow or cold; the API itself is never CDN-cached. Server-rendered stories remain visible while the client checks for updates. The client checks again every 60 seconds while visible, and when returning to the tab (focus events within five seconds are coalesced). Pending ingestion is polled every four seconds for up to one minute; failures keep previously loaded stories and show a retry message. The daily brief reloads after the feed check finishes.
 
 National feed requests trigger a background source check when the last successful check is older than `GENERAL_INGEST_MAX_AGE_SEC` (default 60 seconds). Local scopes use `LOCAL_INGEST_MAX_AGE_SEC` (default 60 seconds). Concurrent national requests share an in-process job, with a 30-second retry cooldown. The existing periodic ingestion loop remains a fallback. Failed national source checks do not count as fresh, and empty local fetches cannot erase existing news.
 
