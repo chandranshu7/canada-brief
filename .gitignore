@@ -47,3 +47,6 @@ frontend/playwright-report/
 
 # TypeScript incremental build info
 *.tsbuildinfo
+
+# Local editor/agent worktrees
+.claude/worktrees/
