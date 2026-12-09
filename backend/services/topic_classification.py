@@ -210,6 +210,16 @@ def _topic_from_keywords(text: str) -> str:
         "g20",
         "nato summit",
         "united nations",
+        "carney",
+        "poilievre",
+        "cabinet",
+        "legislature",
+        "mla",
+        "mpp",
+        "mayor",
+        "city council",
+        "council approves",
+        "council votes",
     ]
     crime_kw = [
         "police",
@@ -310,6 +320,17 @@ def _topic_from_keywords(text: str) -> str:
         "earnings",
         "housing market",
         "mortgage",
+        "jobs",
+        "layoffs",
+        "laid off",
+        "company",
+        "shares",
+        "investment",
+        "housing",
+        "rent",
+        "retail",
+        "prices",
+        "recall",
     ]
     entertainment_kw = [
         "entertainment",
@@ -327,6 +348,10 @@ def _topic_from_keywords(text: str) -> str:
         "actor",
         "actress",
         "director",
+        "singer",
+        "rapper",
+        "novel",
+        "festival",
     ]
     canada_kw = [
         "canada",
@@ -381,14 +406,18 @@ def assign_topic_category(article: Dict[str, Any]) -> str:
     if t:
         return t
 
-    t = _topic_from_url(link)
-    if t:
-        return t
+    # A generic "/canada" or "/national" section says where, not what: let the
+    # headline decide and use it only as the fallback.
+    url_topic = _topic_from_url(link)
+    if url_topic and url_topic != "Canada":
+        return url_topic
 
     blob = _norm_blob(title, excerpt)
     k = _topic_from_keywords(blob)
     if k != "Other":
         return k
+    if url_topic:
+        return url_topic
 
     if _weak_registry_canada(feed_key):
         return "Canada"

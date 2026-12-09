@@ -65,7 +65,9 @@ def _resolve_article_url(link: str) -> str:
 
 def _fetch_page_description(url: str) -> str:
     u = (url or "").strip()
-    if not u:
+    # Unresolved Google News links land on Google's own page, whose description is
+    # Google's tagline, not the article.
+    if not u or "google." in (urlparse(u).hostname or "").lower():
         return ""
     try:
         r = requests.get(u, timeout=min(_OPENAI_TIMEOUT_S, 6.0))

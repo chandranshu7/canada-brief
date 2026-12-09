@@ -11,7 +11,6 @@ does not stay frozen for a whole UTC day.
 
 from __future__ import annotations
 
-import hashlib
 import os
 import time
 from datetime import datetime, timezone
@@ -21,6 +20,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from database import get_articles_page, get_news_max_id
 from services.deterministic_summary import clamp_summary_display
 from services.feed_dedupe import dedupe_articles_stable
+from services.fetch_news import is_usable_story_image
 from services.ranking import _parse_published_for_rank, _utc_naive
 from services.summarize import display_summary_for_response
 
@@ -35,55 +35,24 @@ _cache_payload: Optional[Dict[str, Any]] = None
 _cache_generated_at_monotonic: float = 0.0
 _cached_max_news_id: int = -1
 
-_BRIEF_PLACEHOLDER_IMAGE_URLS = (
-    "https://images.unsplash.com/photo-1504711434969-e33886168f5c?auto=format&fit=crop&w=1200&q=60",
-    "https://images.unsplash.com/photo-1585829365295-ab7cd400c167?auto=format&fit=crop&w=1200&q=60",
-    "https://images.unsplash.com/photo-1495020689067-958852a7765e?auto=format&fit=crop&w=1200&q=60",
-    "https://images.unsplash.com/photo-1451187580459-43490279c0fa?auto=format&fit=crop&w=1200&q=60",
-)
-
-
-def _placeholder_image_for_row(row: Dict[str, Any]) -> str:
-    title = (row.get("title") or "").lower()
-    link = (row.get("link") or "").lower()
-    src = (row.get("source") or "").lower()
-    digest = hashlib.md5(f"{title}|{link}|{src}".encode("utf-8")).hexdigest()
-    idx = int(digest[:8], 16) % len(_BRIEF_PLACEHOLDER_IMAGE_URLS)
-    return _BRIEF_PLACEHOLDER_IMAGE_URLS[idx]
-
-
-def _dedupe_story_images(stories: List[Dict[str, Any]]) -> None:
+def dedupe_story_images(rows: List[Dict[str, Any]]) -> None:
+    """
+    In place: clear images that misrepresent a story (stock placeholders, Google logos,
+    still stored on older rows) and repeats of an image already used higher up.
+    Rows without an image are rendered text-only by the client.
+    """
     seen: set[str] = set()
-    replaced = 0
-
-    def _image_key(url: str) -> str:
-        raw = (url or "").strip().lower()
-        if not raw:
-            return ""
-        try:
-            p = urlparse(raw)
-            host = (p.netloc or "").lower()
-            path = (p.path or "").lower().rstrip("/")
-            if host and path:
-                return f"{host}{path}"
-        except Exception:
-            pass
-        return raw
-
-    for s in stories:
-        raw = (s.get("image_url") or "").strip()
-        if not raw:
-            s["image_url"] = _placeholder_image_for_row(s)
-            replaced += 1
+    for row in rows:
+        raw = (row.get("image_url") or "").strip()
+        if not is_usable_story_image(raw):
+            row["image_url"] = ""
             continue
-        key = _image_key(raw)
+        p = urlparse(raw.lower())
+        key = f"{p.netloc}{p.path.rstrip('/')}" if p.netloc and p.path else raw.lower()
         if key in seen:
-            s["image_url"] = _placeholder_image_for_row(s)
-            replaced += 1
+            row["image_url"] = ""
             continue
         seen.add(key)
-    if replaced > 0:
-        print(f"[daily_brief] image_dedupe replaced={replaced}")
 
 
 def _brief_summary_for_row(row: Dict[str, Any]) -> str:
@@ -168,6 +137,10 @@ def _build_daily_brief_payload_uncached() -> Dict[str, Any]:
     rows = get_articles_page(0, FETCH_WINDOW)
     deduped, removed_n, dup_keys = dedupe_articles_stable(rows)
     ranked = _sort_brief_candidates(deduped)
+    # A brief is read, not scanned: stories with a summary go first, headline-only
+    # ones (mostly Google News) only fill remaining slots.
+    has_summary = {id(r): bool(_brief_summary_for_row(r)) for r in ranked}
+    ranked.sort(key=lambda r: not has_summary[id(r)])
     selected = ranked[:TOP_N]
     ids = [r.get("id") for r in selected]
 
@@ -193,7 +166,7 @@ def _build_daily_brief_payload_uncached() -> Dict[str, Any]:
             }
         )
 
-    _dedupe_story_images(stories)
+    dedupe_story_images(stories)
 
     sec, label = _estimate_read_seconds(summaries_for_time)
     source_ts = _max_last_updated_iso(selected)

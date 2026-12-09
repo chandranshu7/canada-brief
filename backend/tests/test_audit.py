@@ -29,9 +29,9 @@ def test_page_locks_are_scoped():
         coordinator.release_page_summarize(1, mode='local', city='Toronto', province='Ontario')
 
 
-@pytest.mark.parametrize('s', ['x' * 220, 'x' * 221, 'abc ' * 80])
+@pytest.mark.parametrize('s', ['x' * 340, 'x' * 341, 'abc ' * 120])
 def test_summary_length_cap(s):
-    assert len(clamp_summary_display(s)) <= 220
+    assert len(clamp_summary_display(s)) <= 340
 
 
 def test_pagination_and_search(article):
@@ -270,3 +270,68 @@ def test_summary_that_repeats_title_is_dropped():
     assert display_summary_for_response(title=title, summary=title + ' CBC.', rss_excerpt=None, summary_status='ready')[0] == ''
     real = 'The central bank raised rates for a second straight meeting, citing inflation at 3.1 per cent.'
     assert display_summary_for_response(title=title, summary=real, rss_excerpt=None, summary_status='ready')[0] == real
+
+
+# --- reader-facing quality -------------------------------------------------------
+
+def test_ingest_batch_puts_city_first_and_caps_google_news():
+    from services import fetch_news as fn
+
+    g = [{"link": f"https://news.google.com/rss/articles/{i}", "coverage_level": "national"} for i in range(20)]
+    nat = [{"link": f"https://cbc.ca/n/{i}", "coverage_level": "national"} for i in range(5)]
+    city = [{"link": f"https://globalnews.ca/regina/{i}", "coverage_level": "city"} for i in range(3)]
+    items = g + nat + city  # newest first: city items are oldest
+
+    out = fn.select_ingest_batch(items, local=True, limit=10)
+    assert out[:3] == city
+    assert len(out) == 10
+    assert sum("news.google" in a["link"] for a in out) == 3  # 35% of 10
+    # When there aren't enough other stories, Google News fills the rest.
+    assert len(fn.select_ingest_batch(g, local=False, limit=10)) == 10
+
+
+def test_stock_and_google_images_are_not_story_images():
+    from services.fetch_news import is_usable_story_image
+    from services.daily_brief import dedupe_story_images
+
+    assert is_usable_story_image("https://i.cbc.ca/photo.jpg")
+    assert not is_usable_story_image("https://images.unsplash.com/photo-1?w=1200")
+    assert not is_usable_story_image("https://lh3.googleusercontent.com/abc=s0-w300")
+    assert not is_usable_story_image("")
+    rows = [
+        {"image_url": "https://i.cbc.ca/a.jpg"},
+        {"image_url": "https://i.cbc.ca/a.jpg?x=1"},
+        {"image_url": "https://images.unsplash.com/photo-1"},
+    ]
+    dedupe_story_images(rows)
+    assert [r["image_url"] for r in rows] == ["https://i.cbc.ca/a.jpg", "", ""]
+
+
+def test_long_summary_ends_on_a_full_sentence():
+    from services.deterministic_summary import clamp_summary_display
+
+    text = (
+        "The RCMP agreed with most recommendations in the report. It said a special unit "
+        "formed to police protests would be reviewed by the province next year, along with "
+        "its funding and training standards for every officer in the province, plus a "
+        "separate review of how the unit shared intelligence with private security firms "
+        "working for resource companies across the north of the province."
+    )
+    assert clamp_summary_display(text) == "The RCMP agreed with most recommendations in the report."
+
+
+def test_page_description_ignores_google_pages():
+    from services.summarize import _fetch_page_description
+
+    assert _fetch_page_description("https://news.google.com/rss/articles/abc") == ""
+
+
+def test_topic_headline_beats_generic_canada_section():
+    from services.topic_classification import assign_topic_category
+
+    def cat(title, link="https://www.cbc.ca/news/canada/x-1.2"):
+        return assign_topic_category({"title": title, "link": link})
+
+    assert cat("Carney won't attend Modi's Toronto stadium rally") == "Politics"
+    assert cat("Spotify cuts about 400 jobs") == "Business"
+    assert cat("Gus the tortoise is back at the museum") == "Canada"

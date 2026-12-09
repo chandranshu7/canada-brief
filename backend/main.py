@@ -12,7 +12,6 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import urlparse
 from typing import Any, Dict, List, Optional
 
 from dotenv import load_dotenv
@@ -73,7 +72,7 @@ from services.page_summary_coordinator import (
 from services.ranking import compute_rank_score, log_rank_debug_top
 from services.story_clustering import cluster_articles
 from services.topic_classification import log_topic_classification_batch
-from services.daily_brief import _placeholder_image_for_row, get_daily_brief_payload
+from services.daily_brief import dedupe_story_images, get_daily_brief_payload
 from services.feed_dedupe import dedupe_articles_stable
 from services.summarize import display_summary_for_response
 
@@ -148,41 +147,6 @@ _ARTICLE_PUBLIC_KEYS = (
     "related_links",
     "cluster_id",
 )
-
-def _ensure_unique_images(rows: list[dict], label: str) -> None:
-    """Mutates rows in-place so repeated image URLs on the same response are replaced."""
-    seen: set[str] = set()
-    replaced = 0
-
-    def _image_key(url: str) -> str:
-        raw = (url or "").strip().lower()
-        if not raw:
-            return ""
-        try:
-            p = urlparse(raw)
-            host = (p.netloc or "").lower()
-            path = (p.path or "").lower().rstrip("/")
-            if host and path:
-                return f"{host}{path}"
-        except Exception:
-            pass
-        return raw
-
-    for row in rows:
-        raw = (row.get("image_url") or "").strip()
-        if not raw:
-            row["image_url"] = _placeholder_image_for_row(row)
-            replaced += 1
-            continue
-        key = _image_key(raw)
-        if key in seen:
-            row["image_url"] = _placeholder_image_for_row(row)
-            replaced += 1
-            continue
-        seen.add(key)
-    if replaced > 0:
-        print(f"[/news] image_dedupe label={label} replaced={replaced}")
-
 
 def _public_article(row: dict) -> dict:
     """Public JSON shape; summary always length-normalized (legacy DB rows included)."""
@@ -906,7 +870,7 @@ def get_news(
     page_rows, dup_n, dup_keys = dedupe_articles_stable(page_rows)
     if dup_n:
         print(f"[/news] feed_dedupe removed={dup_n} sample_keys={dup_keys!r}")
-    _ensure_unique_images(page_rows, label=f"page:{page}")
+    dedupe_story_images(page_rows)
 
     for row in page_rows:
         _apply_summary_for_display(row)
