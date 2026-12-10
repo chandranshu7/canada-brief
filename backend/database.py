@@ -857,8 +857,12 @@ def merge_news_articles(items: List[Dict]) -> Tuple[int, Dict[str, Any]]:
     content fingerprint (title + source + published) is not already present.
     Each accepted row is committed immediately (separate transaction) so new stories
     appear without waiting for the full merge batch.
+    A story already stored with an unusable photo (old stock placeholder, Google logo,
+    none) gets the photo found by this ingest, so old rows don't stay text-only.
     Returns (inserted_count, diagnostics).
     """
+    from services.fetch_news import is_usable_story_image  # avoid import cycle at load
+
     diag: Dict[str, Any] = {
         "merge_candidates": len(items),
         "merge_skipped_missing_link": 0,
@@ -867,6 +871,7 @@ def merge_news_articles(items: List[Dict]) -> Tuple[int, Dict[str, Any]]:
         "merge_skipped_duplicate_db_content_hash": 0,
         "merge_skipped_duplicate_batch_content_hash": 0,
         "merge_skipped_integrity_error": 0,
+        "merge_images_backfilled": 0,
         "sample_skipped_duplicates": [],
         "sample_new_links": [],
     }
@@ -881,16 +886,20 @@ def merge_news_articles(items: List[Dict]) -> Tuple[int, Dict[str, Any]]:
         rows = conn.execute(
             text(
                 """
-                SELECT link, title, source, published FROM news
+                SELECT link, title, source, published, id, image_url FROM news
                 """
             )
         ).fetchall()
     existing_db: set[str] = set()
     existing_fp: set[str] = set()
+    # normalized link -> id, for stored rows whose photo is unusable
+    needs_image: Dict[str, int] = {}
     for r in rows:
         lk = r[0]
         if lk:
             existing_db.add(normalize_link(str(lk)))
+            if not is_usable_story_image(r[5] or ""):
+                needs_image[normalize_link(str(lk))] = int(r[4])
         existing_fp.add(
             content_fingerprint_for_dedup(
                 {
@@ -903,6 +912,7 @@ def merge_news_articles(items: List[Dict]) -> Tuple[int, Dict[str, Any]]:
 
     seen_batch: set[str] = set()
     seen_batch_fp: set[str] = set()
+    image_updates: List[Dict[str, Any]] = []
     inserted_count = 0
     for a in items:
         row = _article_row_for_insert(a)
@@ -921,6 +931,9 @@ def merge_news_articles(items: List[Dict]) -> Tuple[int, Dict[str, Any]]:
         nk = normalize_link(raw_link)
         fp = content_fingerprint_for_dedup(a)
         if nk in existing_db:
+            new_image = (row.get("image_url") or "").strip()
+            if nk in needs_image and is_usable_story_image(new_image):
+                image_updates.append({"id": needs_image.pop(nk), "image_url": new_image})
             diag["merge_skipped_duplicate_db_link"] += 1
             if len(diag["sample_skipped_duplicates"]) < _cap:
                 diag["sample_skipped_duplicates"].append(
@@ -988,11 +1001,20 @@ def merge_news_articles(items: List[Dict]) -> Tuple[int, Dict[str, Any]]:
         existing_db.add(nk)
         existing_fp.add(fp)
 
+    if image_updates:
+        with engine.begin() as conn:
+            conn.execute(
+                text("UPDATE news SET image_url = :image_url WHERE id = :id"),
+                image_updates,
+            )
+        diag["merge_images_backfilled"] = len(image_updates)
+
     print(
         f"[db] merge_news_articles candidates={diag['merge_candidates']} "
         f"skipped_missing_link={diag['merge_skipped_missing_link']} "
         f"skipped_dup_db={diag['merge_skipped_duplicate_db_link']} "
         f"skipped_dup_batch={diag['merge_skipped_duplicate_batch_link']} "
+        f"images_backfilled={diag['merge_images_backfilled']} "
         f"skipped_dup_db_fp={diag['merge_skipped_duplicate_db_content_hash']} "
         f"skipped_dup_batch_fp={diag['merge_skipped_duplicate_batch_content_hash']} "
         f"skipped_integrity={diag['merge_skipped_integrity_error']} "
